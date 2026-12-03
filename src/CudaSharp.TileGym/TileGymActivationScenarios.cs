@@ -34,7 +34,7 @@ static class TileGymActivationScenarios
         var rows = Math.Max(1, count / 1024);
         yield return SiluAndMul(rows, 1024, backward: false);
         yield return SiluAndMul(rows, 1024, backward: true);
-        yield return SiluAndMulRowWise(rows, 1024);
+        yield return SiluAndMulRowWise(runtime, rows, 1024);
         yield return Swiglu(rows, 1024, backward: false);
         yield return Swiglu(rows, 1024, backward: true);
         yield return SwigluPersistent(rows, 1024);
@@ -44,9 +44,10 @@ static class TileGymActivationScenarios
     {
         const string name = "relu_activation_fwd_kernel";
         var candidates = TileGymElementwiseCandidates.For(count);
+        var vectorizable = operation == TileGymReluOperation.Relu && count % 4 == 0;
         var kernel = TileGymKernel.Tuned("activation/relu.cuh", name,
             "const float*, float*, int, float, float, float, bool",
-            new TileGymElementwiseProblem(count, (int)operation), candidates);
+            new TileGymElementwiseProblem(count, (int)operation, vectorizable), candidates);
         return new(kernel, (runtime, report) =>
         {
             using var input = runtime.Allocate<float>(count);
@@ -70,9 +71,10 @@ static class TileGymActivationScenarios
     {
         const string name = "relu_activation_bwd_kernel";
         var candidates = TileGymElementwiseCandidates.For(count);
+        var vectorizable = count % 4 == 0;
         var kernel = TileGymKernel.Tuned("activation/relu.cuh", name,
             "const float*, const float*, float*, int, float, float, float, bool",
-            new TileGymElementwiseProblem(count, (int)operation), candidates);
+            new TileGymElementwiseProblem(count, (int)operation, vectorizable), candidates);
         return new(kernel, (runtime, report) =>
         {
             using var dy = runtime.Allocate<float>(count);
@@ -100,8 +102,8 @@ static class TileGymActivationScenarios
         var name = backward ? "gelu_bwd_kernel" : "gelu_fwd_kernel";
         var signature = backward ? "const float*, const float*, float*, int" : "const float*, float*, int";
         var candidates = TileGymElementwiseCandidates.For(count);
-        var kernel = TileGymKernel.Tuned("activation/gelu.cuh", name, signature,
-            new TileGymElementwiseProblem(count, 0), candidates);
+        var problem = new TileGymElementwiseProblem(count, 0, count % 4 == 0);
+        var kernel = TileGymKernel.Tuned("activation/gelu.cuh", name, signature, problem, candidates);
         return new(kernel, (runtime, report) =>
         {
             using var x = runtime.Allocate<float>(count);
@@ -136,9 +138,8 @@ static class TileGymActivationScenarios
     static TileGymBenchmark Geglu(int rows, int hidden, bool backward)
     {
         var name = backward ? "geglu_bwd_kernel" : "geglu_fwd_kernel";
-        var signature = backward ? "float*, const float*, const float*, int, int, int, int" :
-            "const float*, float*, int, int, int, int";
-        var problem = new TileGymElementwiseProblem(rows * hidden, 0);
+        var signature = backward ? "float*, const float*, const float*, int" : "const float*, float*, int";
+        var problem = new TileGymGeGluProblem(rows * hidden, hidden, hidden * 2, hidden, 0);
         var candidates = TileGymElementwiseCandidates.For(problem.Count);
         var kernel = TileGymKernel.Tuned("activation/geglu.cuh", name, signature, problem, candidates);
         return new(kernel, (runtime, report) =>
@@ -159,12 +160,12 @@ static class TileGymActivationScenarios
                 if (backward)
                 {
                     cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
-                        output.Pointer, dy!.Pointer, x.Pointer, hidden, hidden * 2, hidden, elements).Ok();
+                        output.Pointer, dy!.Pointer, x.Pointer, elements).Ok();
                 }
                 else
                 {
                     cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
-                        x.Pointer, output.Pointer, hidden, hidden * 2, hidden, elements).Ok();
+                        x.Pointer, output.Pointer, elements).Ok();
                 }
             }
             var expected = new float[output.Length];
@@ -195,7 +196,10 @@ static class TileGymActivationScenarios
     {
         var name = backward ? "silu_and_mul_backward_kernel" : "silu_and_mul_kernel";
         var signature = backward ? "const float*, const float*, float*, int, int" : "const float*, float*, int, int";
-        var kernel = TileGymKernel.Fixed("silu_and_mul.cuh", name, $"float, {hidden}", signature,
+        var templateArguments = backward
+            ? $"float, {hidden}, {hidden}, {hidden * 2}, true, 8, 1"
+            : $"float, {hidden}";
+        var kernel = TileGymKernel.Fixed("silu_and_mul.cuh", name, templateArguments, signature,
             new TileCppGrid((uint)rows), $"float,BLOCK_SIZE={hidden}");
         return new(kernel, (runtime, report) =>
         {
@@ -229,12 +233,13 @@ static class TileGymActivationScenarios
         });
     }
 
-    static TileGymBenchmark SiluAndMulRowWise(int rows, int hidden)
+    static TileGymBenchmark SiluAndMulRowWise(TileGymRuntime runtime, int rows, int hidden)
     {
         const string name = "silu_and_mul_kernel_row_wise";
         var n = hidden * 2;
+        var workerWarps = runtime.Architecture == 107 ? 4 : 8;
         var kernel = TileGymKernel.Fixed("silu_and_mul.cuh", name,
-            $"float, {n}, {hidden}, {hidden}, {n}, {hidden}", "float*, float*",
+            $"float, {n}, {hidden}, {hidden}, {n}, {hidden}, true, {workerWarps}, 1", "float*, float*",
             new TileCppGrid((uint)rows), $"float,N={n},HIDDEN_SIZE={hidden}");
         return new(kernel, (runtime, report) =>
         {
@@ -256,7 +261,10 @@ static class TileGymActivationScenarios
         var name = backward ? "swiglu_backward_kernel" : "swiglu_forward_kernel_gather";
         var signature = backward ? "const float*, const float*, const float*, float*, float*, int, int" :
             "const float*, const float*, float*, int, int";
-        var kernel = TileGymKernel.Fixed("swiglu.cuh", name, $"float, {columns}", signature,
+        var templateArguments = backward
+            ? $"float, {columns}"
+            : $"float, {columns}, false, true";
+        var kernel = TileGymKernel.Fixed("swiglu.cuh", name, templateArguments, signature,
             new TileCppGrid((uint)rows), $"float,BLOCK_SIZE={columns}");
         return new(kernel, (runtime, report) =>
         {
@@ -380,10 +388,24 @@ static class TileGymActivationScenarios
         };
     }
     static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));
-    static float Gelu(float x) => .5f * x * (1f + MathF.Tanh(.7978845608028654f * (x + .044715f * x * x * x)));
-    static float GeluDerivative(float x) =>
-        .5f * (1f + MathF.Tanh(.7978845608028654f * (x + .044715f * x * x * x))) +
-        x * .3989422804014327f * MathF.Exp(-.5f * x * x);
+    static float Gelu(float x) => x * NormalCdf(x);
+    static float GeluDerivative(float x) => NormalCdf(x) + x * NormalPdf(x);
+    static float NormalCdf(float x) => .5f * (1f + Erf(x * .7071067811865476f));
+    static float NormalPdf(float x) => .3989422804014327f * MathF.Exp(-.5f * x * x);
+    static float Erf(float x)
+    {
+        const float p = .3275911f;
+        const float a1 = .254829592f;
+        const float a2 = -.284496736f;
+        const float a3 = 1.421413741f;
+        const float a4 = -1.453152027f;
+        const float a5 = 1.061405429f;
+        var magnitude = MathF.Abs(x);
+        var t = 1f / (1f + p * magnitude);
+        var polynomial = (((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t);
+        var result = 1f - polynomial * MathF.Exp(-magnitude * magnitude);
+        return x < 0f ? -result : result;
+    }
     static float[] SiluReference(float[] input, int rows, int hidden, bool backward)
     {
         var result = new float[backward ? input.Length : rows * hidden];

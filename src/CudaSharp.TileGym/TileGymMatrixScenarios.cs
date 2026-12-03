@@ -34,8 +34,10 @@ static class TileGymMatrixScenarios
         var name = persistent ? "static_persistent_matmul_kernel" : "matmul_kernel";
         var candidates = TileGymMatmulCandidates.Select(problem, options.TileM, options.TileN,
             options.TileK, options.Occupancy);
-        var kernel = TileGymKernel.Tuned(problem.Header, name, "const float*, const float*, float*",
-            problem, candidates);
+        var signature = persistent
+            ? "const float*, const float*, float*, int"
+            : "const float*, const float*, float*";
+        var kernel = TileGymKernel.Tuned(problem.Header, name, signature, problem, candidates);
         return new(kernel, (runtime, report) =>
         {
             using var a = runtime.Allocate<float>(m * k);
@@ -45,9 +47,19 @@ static class TileGymMatrixScenarios
             var hb = Values(b.Length, .015f);
             a.CopyFrom(ha);
             b.CopyFrom(hb);
-            void Launch(CUfunction function, TileCppGrid grid) =>
-                cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
-                    a.Pointer, b.Pointer, c.Pointer).Ok();
+            void Launch(CUfunction function, TileCppGrid grid)
+            {
+                if (persistent)
+                {
+                    cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
+                        a.Pointer, b.Pointer, c.Pointer, k).Ok();
+                }
+                else
+                {
+                    cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
+                        a.Pointer, b.Pointer, c.Pointer).Ok();
+                }
+            }
             Action? validate = null;
             if (!options.SkipValidation)
             {

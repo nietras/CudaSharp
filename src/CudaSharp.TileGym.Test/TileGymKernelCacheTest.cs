@@ -183,8 +183,8 @@ public class TileGymKernelCacheTest
         WithContext((compiler, context) =>
         {
             using var cache = new TileGymKernelCache(compiler, context);
-            var forward = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0", "float, 128, 0"]);
-            var backward = new TileGymKernelRequest(new(Header, Backward, BackwardSignature), ["float, 64, 0"]);
+            var forward = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0, true", "float, 128, 0, true"]);
+            var backward = new TileGymKernelRequest(new(Header, Backward, BackwardSignature), ["float, 64, 0, true"]);
             var plan = TileGymCompilationPlan.Create([forward, backward]);
             using var writer = new StringWriter(CultureInfo.InvariantCulture);
             using var progress = new StringWriter(CultureInfo.InvariantCulture);
@@ -231,7 +231,7 @@ public class TileGymKernelCacheTest
                 var cachedTrace = writer.ToString()[firstTrace.Length..];
                 Assert.DoesNotContain(".nvrtcCompileProgram[", cachedTrace);
 
-                var incremental = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0", "float, 256, 0"]);
+                var incremental = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0, true", "float, 256, 0, true"]);
                 var expandedPlan = TileGymCompilationPlan.Create([incremental]);
                 var expanded = cache.Prepare(expandedPlan);
                 Assert.HasCount(1, expanded.Batches!);
@@ -267,7 +267,7 @@ public class TileGymKernelCacheTest
         WithContext((compiler, context) =>
         {
             using var cache = new TileGymKernelCache(compiler, context);
-            var request = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0", "missing_type, 64, 0"]);
+            var request = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0, true", "missing_type, 64, 0, true"]);
             var flat = request.Specializations.Reverse().ToArray();
             var summary = cache.Prepare(flat);
             Assert.AreEqual(1, summary.Failed);
@@ -305,7 +305,7 @@ public class TileGymKernelCacheTest
         var benchmark = new TileGymBenchmark(kernel, static (_, _) => { });
         var summary = runtime.Precompile([benchmark, benchmark]);
         Assert.HasCount(1, summary.Results);
-        Assert.AreEqual("float, 64, 0", summary.Results[0].Spec.TemplateArguments);
+        Assert.AreEqual("float, 64, 0, true", summary.Results[0].Spec.TemplateArguments);
         Assert.HasCount(1, summary.Batches!);
         Assert.AreEqual(0, summary.Failed);
     }
@@ -403,7 +403,7 @@ public class TileGymKernelCacheTest
 
     sealed class ReluProblem : ITileGymProblem
     {
-        public string TemplateArguments(TileGymCandidate candidate) => $"float, {candidate["BlockSize"]}, 0";
+        public string TemplateArguments(TileGymCandidate candidate) => $"float, {candidate["BlockSize"]}, 0, true";
         public TileCppGrid Grid(TileGymCandidate candidate) => new(1);
     }
 }

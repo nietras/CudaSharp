@@ -155,7 +155,7 @@ public class TileCppTest
         var scenarios = string.Join('\n', scenarioSources);
         var missing = kernels.Where(kernel => !scenarios.Contains($"\"{kernel}\"", StringComparison.Ordinal)).ToArray();
 
-        Assert.HasCount(60, kernels);
+        Assert.HasCount(61, kernels);
         var missingKernels = string.Join(", ", missing);
         Assert.IsEmpty(missing, $"Missing Tester scenarios: {missingKernels}");
     }
@@ -170,12 +170,12 @@ public class TileCppTest
             var root = Path.Combine(AppContext.BaseDirectory, "src-tilecpp", "tilegym");
             var cases = new[]
             {
-                ("softmax.cuh","softmax_kernel","float, 64, 0","float*, const float*, int, int, int, int, int"),
+                ("softmax.cuh","softmax_kernel","float, 64, 0, 1, 4, 4, 64","float*, const float*, int, int, int, int, int"),
                 ("matmul.cuh","matmul_kernel","float, 64, 64, 64, 64, 64, 32, 8, 2, false, false, 1, 2","const float*, const float*, float*"),
                 ("bmm.cuh","bmm_kernel","float, 64, 64, 32, 8, false, false","const float*, const float*, float*, int, int, int, int"),
                 ("dropout.cuh","seeded_dropout_kernel","float, 256, 4096, 0.25f, 2654435761u","const float*, float*"),
-                ("rope.cuh","rope_kernel","float, float, float, 1, 2, 1, 2, 1, 32, 32, 64, 1, 4, 512, 256, 64, 256, 256, 64","float*, float*, const float*, const float*"),
-                ("mla_decoding.cuh","naive_absorb_mla_transpose","float, 64, 1, 64, 16, 0, 64, true","float*, float*, float*, float*, float*, float*, float, long long, int, long long, int, long long, int, long long, int, long long, int, int, int"),
+                ("rope.cuh","rope_kernel","float, float, float, 1, 2, 1, 2, 1, 32, 32, 64, 1, 4, 512, 256, 64, 256, 256, 64, 256, 64, 1, 256, 64, 1, 16, 16, 16, 16","float*, float*, const float*, const float*"),
+                ("mla_decoding.cuh","naive_absorb_mla_transpose","float, 64, 1, 64, 16, 0, 64, true, false","float*, float*, float*, float*, float*, float*, float, long long, int, long long, int, long long, int, long long, int, long long, int, int, int"),
                 ("moe_align_block.cuh","moe_align_block_size_stage2","int, 4, 4, 4","int*"),
                 ("moe_align_block.cuh","moe_align_block_size_stage3","int, 4, 4, 4","int*, int*, const int*, int*"),
             };
@@ -313,7 +313,7 @@ public class TileCppTest
             const string source = """
                 using int32_t = int;
                 #include "relu.cuh"
-                template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0>(
+                template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0, true>(
                     const float*, float*, int, float, float, float, bool);
                 """;
             var supportedArchitectures = nvrtcGetSupportedArchs();
@@ -321,7 +321,7 @@ public class TileCppTest
             var compiler = new TileCppCompiler(highestArchitecture);
 
             var compilation = compiler.CompileKernel(source, "relu.cu",
-                "&relu_activation_fwd_kernel<float, 64, 0>", new TileCppConfig([]), [header]);
+                "&relu_activation_fwd_kernel<float, 64, 0, true>", new TileCppConfig([]), [header]);
 
             Assert.IsNotEmpty(compilation.TileIr);
             var entryPointIsEmpty = string.IsNullOrWhiteSpace(compilation.EntryPoint);
@@ -350,14 +350,14 @@ public class TileCppTest
         const string source = """
             #include <cmath>
             #include "softmax.cuh"
-            template __tile_global__ void softmax_kernel<float, 256, 0>(
+            template __tile_global__ void softmax_kernel<float, 256, 0, 1, 4, 4, 256>(
                 float*, const float*, int, int, int, int, int);
             """;
         var supportedArchitectures = nvrtcGetSupportedArchs();
         var highestArchitecture = supportedArchitectures[^1];
         var compiler = new TileCppCompiler(highestArchitecture);
         var compilation = compiler.CompileKernel(source, "softmax_infinity.cu",
-            "&softmax_kernel<float, 256, 0>", new TileCppConfig([]),
+            "&softmax_kernel<float, 256, 0, 1, 4, 4, 256>", new TileCppConfig([]),
             [header, new TileCppHeader("cmath", "#ifndef INFINITY\n#define INFINITY __builtin_bit_cast(float, 0x7f800000u)\n#endif\n")]);
         Assert.IsNotEmpty(compilation.TileIr);
     }
@@ -384,7 +384,7 @@ public class TileCppTest
             const string source = """
                 using int32_t = int;
                 #include "relu.cuh"
-                template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0>(
+                template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0, true>(
                     const float*, float*, int, float, float, float, bool);
                 """;
             var deviceArchitecture = device.GetArchitecture();
@@ -392,9 +392,9 @@ public class TileCppTest
             compiler.PrepareBundledHeaders();
             var config = new TileCppConfig([]);
             var compilation = compiler.CompileKernel(source, "relu_without_used.cu",
-                "&relu_activation_fwd_kernel<float, 64, 0>", config, [header]);
+                "&relu_activation_fwd_kernel<float, 64, 0, true>", config, [header]);
             using var kernel = new TileCppKernel(compiler, source, "relu_without_used.cu",
-                "relu_activation_fwd_kernel", [header], nameExpression: "&relu_activation_fwd_kernel<float, 64, 0>");
+                "relu_activation_fwd_kernel", [header], nameExpression: "&relu_activation_fwd_kernel<float, 64, 0, true>");
             Assert.ThrowsExactly<InvalidOperationException>(() => kernel.LoadFunction(config));
             var otherConfig = new TileCppConfig([new("VARIANT", "1")]);
             var compiledBytes = kernel.Compile(config);

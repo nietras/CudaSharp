@@ -16,8 +16,9 @@ readonly record struct TileGymMatmulProblem(
         var common = $"{ElementType}, {M}, {N}, {K}, {candidate["TileM"]}, {candidate["TileN"]}, " +
             $"{candidate["TileK"]}, {candidate["GroupM"]}";
         var kTiles = Persistent ? "" : $", {CeilDiv(K, tileK)}";
+        var loadLatency = Persistent ? ", -1" : "";
         return $"{common}{kTiles}, {Bool(TransposeA)}, {Bool(TransposeB)}, " +
-            $"{candidate["NumCtas"]}, {candidate["Occupancy"]}";
+            $"{candidate["NumCtas"]}, {candidate["Occupancy"]}{loadLatency}";
     }
 
     public TileCppGrid Grid(TileGymCandidate candidate)

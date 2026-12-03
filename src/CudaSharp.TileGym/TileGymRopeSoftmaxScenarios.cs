@@ -10,10 +10,11 @@ static class TileGymRopeSoftmaxScenarios
     {
         yield return Rope(backward: false);
         yield return Rope(backward: true);
-        yield return Softmax(online: false, backward: false);
-        yield return Softmax(online: false, backward: true);
-        yield return Softmax(online: true, backward: false);
-        yield return Softmax(online: true, backward: true);
+        yield return Softmax(runtime.SmCount, online: false, backward: false);
+        yield return Softmax(runtime.SmCount, online: false, backward: false, warps: true);
+        yield return Softmax(runtime.SmCount, online: false, backward: true);
+        yield return Softmax(runtime.SmCount, online: true, backward: false);
+        yield return Softmax(runtime.SmCount, online: true, backward: true);
     }
 
     static TileGymBenchmark Rope(bool backward)
@@ -32,6 +33,7 @@ static class TileGymRopeSoftmaxScenarios
             templates += $", {qHeads * sequence * head}, {sequence * head}, {head}, " +
                 $"{kHeads * sequence * head}, {sequence * head}, {head}";
         }
+        templates += $", {sequence * head}, {head}, 1, {sequence * head}, {head}, 1, 16, 16, 16, 16";
         var kernel = TileGymKernel.Fixed("rope.cuh", name, templates, "float*, float*, const float*, const float*",
             new TileCppGrid(batch * sequence));
         return new(kernel, (runtime, report) =>
@@ -79,23 +81,24 @@ static class TileGymRopeSoftmaxScenarios
         });
     }
 
-    static TileGymBenchmark Softmax(bool online, bool backward)
+    static TileGymBenchmark Softmax(int smCount, bool online, bool backward, bool warps = false)
     {
         const int rows = 16;
         var columns = online ? 1025 : 256;
-        var name = (backward, online) switch
+        var name = (backward, online, warps) switch
         {
-            (true, true) => "online_softmax_kernel_backward",
-            (true, false) => "softmax_kernel_backward",
-            (false, true) => "online_softmax_kernel",
-            (false, false) => "softmax_kernel",
+            (true, true, _) => "online_softmax_kernel_backward",
+            (true, false, _) => "softmax_kernel_backward",
+            (false, true, _) => "online_softmax_kernel",
+            (false, false, true) => "softmax_kernel_warps",
+            _ => "softmax_kernel",
         };
         var signature = backward
             ? "float*, const float*, const float*, int, int, int, int"
             : online
                 ? "float*, const float*, int, int, int"
                 : "float*, const float*, int, int, int, int, int";
-        var problem = new TileGymSoftmaxProblem(rows, columns, online, backward);
+        var problem = new TileGymSoftmaxProblem(rows, columns, online, backward, warps, smCount);
         var candidates = TileGymSoftmaxCandidates.For(problem);
         var kernel = TileGymKernel.Tuned("softmax.cuh", name, signature, problem, candidates);
         return new(kernel, (runtime, report) =>
@@ -144,7 +147,7 @@ static class TileGymRopeSoftmaxScenarios
                 else
                 {
                     cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
-                        output.Pointer, input.Pointer, columns, columns, rows, columns, rows).Ok();
+                        output.Pointer, input.Pointer, columns, columns, rows, columns, checked((int)grid.X)).Ok();
                 }
             }
             var run = runtime.Run(kernel, Launch, () => output.Validate(expected, name, 8e-4f, 8e-4f));

@@ -14,7 +14,8 @@ readonly record struct TileGymBmmProblem(
             $"{candidate["TileK"]}, {candidate["GroupM"]}, " +
             $"{Bool(TransposeA)}, {Bool(TransposeB)}";
         return Persistent
-            ? $"{common}, {Batch}, {M}, {N}, {K}, {candidate["NumCtas"]}, {candidate["Occupancy"]}"
+            ? $"{common}, {Batch}, {M}, {N}, {K}, {candidate["NumCtas"]}, " +
+                $"{candidate["Occupancy"]}, {Bool(Architecture is 120 or 121)}"
             : common;
     }
 

@@ -58,7 +58,7 @@ static class TileGymMlaScenarios
         const int heads = 1, s = 64, d = 64, kd = 16;
         var name = transpose ? "naive_absorb_mla_transpose" : "naive_absorb_mla";
         var kernel = TileGymKernel.Fixed("mla_decoding.cuh", name,
-            transpose ? $"float, {d}, 1, 64, {kd}, 0, {s}, true" : $"float, {d}, 1, 64, {kd}",
+            transpose ? $"float, {d}, 1, 64, {kd}, 1, {s}, true, false" : $"float, {d}, 1, 64, {kd}",
             "float*, float*, float*, float*, float*, float*, float, long long, int, long long, int, " +
             "long long, int, long long, int, long long, int, int, int" + (transpose ? "" : ", int"),
             Single, "BLOCK_H=1,BLOCK_N=64");

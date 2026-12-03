@@ -16,14 +16,14 @@ namespace CudaSharp.TileGym.Test;
 [TestClass]
 public class TileCppBatchTest
 {
-    const string FirstExpression = "&relu_activation_fwd_kernel<float, 64, 0>";
-    const string SecondExpression = "&relu_activation_fwd_kernel<float, 128, 0>";
+    const string FirstExpression = "&relu_activation_fwd_kernel<float, 64, 0, true>";
+    const string SecondExpression = "&relu_activation_fwd_kernel<float, 128, 0, true>";
     const string Source = """
         using int32_t = int;
         #include "relu.cuh"
-        template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0>(
+        template __tile_global__ void relu_activation_fwd_kernel<float, 64, 0, true>(
             const float*, float*, int, float, float, float, bool);
-        template __tile_global__ void relu_activation_fwd_kernel<float, 128, 0>(
+        template __tile_global__ void relu_activation_fwd_kernel<float, 128, 0, true>(
             const float*, float*, int, float, float, float, bool);
         """;
 

@@ -15,7 +15,7 @@ static class TileGymTuningChecks
         var persistent = problem with { Persistent = true };
         Require(persistent.Grid(candidate) == new TileCppGrid(18), "Persistent matmul grid.");
         Require(persistent.TemplateArguments(candidate) ==
-            "float, 129, 257, 65, 64, 128, 32, 8, true, false, 1, 2", "Persistent template order.");
+            "float, 129, 257, 65, 64, 128, 32, 8, true, false, 1, 2, -1", "Persistent template order.");
         Require(TileGymMatmulCandidates.For(problem).Count == 2, "SM120 standard candidates.");
         Require(TileGymMatmulCandidates.For(persistent).Count == 7, "SM120 persistent candidates.");
         Require(TileGymMatmulCandidates.For(problem with { Architecture = 80 }).Count == 24,
@@ -42,7 +42,7 @@ static class TileGymTuningChecks
         Require(bmmCandidates.Count == 24, "SM120 persistent BMM candidates.");
         Require(bmm.Grid(bmmCandidates[0]) == new TileCppGrid(2), "Persistent BMM grid.");
         Require(bmm.TemplateArguments(bmmCandidates[0]) ==
-            "float, 64, 64, 32, 8, false, false, 2, 64, 64, 64, 1, 1", "Persistent BMM template order.");
+            "float, 64, 64, 32, 8, false, false, 2, 64, 64, 64, 1, 1, true", "Persistent BMM template order.");
         Require((bmm with { Persistent = false }).Grid(TileGymBmmCandidates.For(bmm with { Persistent = false })[0]) ==
             new TileCppGrid(1, 2), "Normal BMM grid.");
 
@@ -92,20 +92,32 @@ static class TileGymTuningChecks
         {
             var specialization = elementwise with { Operation = (int)operation };
             Require(specialization.TemplateArguments(TileGymElementwiseCandidates.For(1025)[0]) ==
-                $"float, 256, {(int)operation}", "Activation OP template argument.");
+                $"float, 256, {(int)operation}, false", "Activation OP template argument.");
             Require(float.IsFinite(TileGymActivationScenarios.ReluReference(-1f, operation, .5f, .125f,
                 1f / 3, false)), "Activation forward reference.");
             Require(float.IsFinite(TileGymActivationScenarios.ReluReference(-1f, operation, .5f, .125f,
                 1f / 3, true)), "Activation backward reference.");
         }
+        var alignedElementwise = elementwise with { Count = 1024, Vectorizable = true };
+        Require(alignedElementwise.TemplateArguments(TileGymElementwiseCandidates.For(1024)[0]) ==
+            "float, 256, 0, true", "Vectorizable activation template argument.");
+        var geglu = new TileGymGeGluProblem(1024, 256, 512, 256, 0);
+        Require(geglu.TemplateArguments(TileGymElementwiseCandidates.For(1024)[0]) ==
+            "float, 256, 512, 256, 256, 0", "GeGLU template arguments.");
         var softmax = new TileGymSoftmaxProblem(4, 256, false, false);
-        Require(TileGymSoftmaxCandidates.For(softmax).Count == 2, "Single-pass softmax pruning.");
-        Require(softmax.TemplateArguments(TileGymSoftmaxCandidates.For(softmax)[0]) == "float, 256, 0",
-            "Single-pass softmax template arguments.");
-        Require((softmax with { Online = true }).TemplateArguments(TileGymSoftmaxCandidates.For(softmax with { Online = true })[0]) == "float, 128",
-            "Online softmax template arguments.");
-        Require(TileGymSoftmaxCandidates.For(softmax with { Online = true }).Count == 3,
-            "Online softmax variants.");
+        Require(TileGymSoftmaxCandidates.For(softmax).Count == 8, "Single-pass softmax candidates.");
+        Require(softmax.TemplateArguments(TileGymSoftmaxCandidates.For(softmax)[0]) ==
+            "float, 256, 0, 1, 2, 4, 256", "Single-pass softmax template arguments.");
+        var onlineSoftmax = softmax with { Online = true, Columns = 1025 };
+        Require(onlineSoftmax.TemplateArguments(TileGymSoftmaxCandidates.For(onlineSoftmax)[0]) ==
+            "float, 128, 0, 1025", "Online softmax template arguments.");
+        Require(TileGymSoftmaxCandidates.For(onlineSoftmax).Count == 3, "Online softmax variants.");
+        var tailSoftmax = softmax with { Columns = 513 };
+        Require(tailSoftmax.TemplateArguments(TileGymSoftmaxCandidates.For(tailSoftmax)[0]) ==
+            "float, 1024, 0, 0, 2, 4, 513", "Masked softmax template arguments.");
+        var backwardSoftmax = tailSoftmax with { Backward = true };
+        Require(backwardSoftmax.TemplateArguments(TileGymSoftmaxCandidates.For(backwardSoftmax)[0]) ==
+            "float, 1024", "Masked softmax backward block size.");
         var dropout = new TileGymDropoutProblem(4097, .25f, 2654435761u);
         Require(dropout.Grid(TileGymDropoutCandidates.For()[0]) == new TileCppGrid(17),
             "Dropout masked tail grid.");

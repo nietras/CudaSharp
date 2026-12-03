@@ -17,6 +17,8 @@ import fcntl
 import hashlib
 import logging
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -65,6 +67,12 @@ def _get_current_device_arch_flag() -> str:
     return f"sm_{_get_current_device_arch()}"
 
 
+def _format_template_params(cpp_type, template_params):
+    return [cpp_type] + [
+        ("true" if value else "false") if isinstance(value, bool) else str(value) for value in template_params
+    ]
+
+
 # Cache directory for compiled cubins
 # Use TILECPP_CACHE_DIR env var if set, otherwise use ~/.cache/tilecpp (matching XDG convention)
 def _get_cache_dir() -> Path:
@@ -78,7 +86,9 @@ def _get_cache_dir() -> Path:
             cache_dir = Path(xdg_cache) / "tilecpp"
         else:
             cache_dir = Path.home() / ".cache" / "tilecpp"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Created lazily on the first compile: importing this module (which
+    # tilegym does at import time to probe the backend) must not fail when
+    # the cache location is not writable.
     return cache_dir
 
 
@@ -121,6 +131,11 @@ class _FileLock:
             fcntl.flock(self._fd, fcntl.LOCK_UN)
             os.close(self._fd)
             self._fd = -1
+
+
+def _read_cached_cubin(path: Path) -> Optional[bytes]:
+    """Return the on-disk cached cubin at *path*, or None if there is none."""
+    return path.read_bytes() if path.exists() else None
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -236,6 +251,17 @@ def get_scalar_converter(dtype: torch.dtype) -> Callable:
     return get_dtype_info(dtype)[1]
 
 
+def ptr_alignment(tensor: torch.Tensor) -> int:
+    """Byte alignment of ``tensor``'s data pointer, capped at 16.
+
+    Pass it as the template argument of ``ct::assume_aligned`` for pointers to
+    caller-provided tensors, which may be views at any element offset. Fresh
+    allocations, and therefore ordinary contiguous tensors, give 16.
+    """
+    ptr = tensor.data_ptr()
+    return 16 if ptr % 16 == 0 else ptr & -ptr
+
+
 # =============================================================================
 # CUDA Compilation
 # =============================================================================
@@ -246,11 +272,36 @@ def get_source_hash(source: str) -> str:
     return hashlib.md5(source.encode()).hexdigest()[:16]
 
 
+_compiler_fingerprints: Dict[str, str] = {}
+
+
+def _compiler_fingerprint() -> str:
+    """Identify the nvcc in NVCC_PATH so cached cubins are not reused across compilers.
+
+    Uses ``nvcc --version``, so switching TILECPP_NVCC_PATH or upgrading the toolkit's
+    nvcc misses the cache. When that cannot run or exits nonzero, falls back to the
+    resolved path of the executable found on PATH, or to NVCC_PATH itself if none is.
+    """
+    if NVCC_PATH not in _compiler_fingerprints:
+        try:
+            identity = subprocess.run(
+                [NVCC_PATH, "--version"], capture_output=True, text=True, timeout=10, check=True
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            identity = ""
+        if not identity:
+            executable = shutil.which(NVCC_PATH)
+            identity = os.path.realpath(executable) if executable else NVCC_PATH
+        _compiler_fingerprints[NVCC_PATH] = identity
+    return _compiler_fingerprints[NVCC_PATH]
+
+
 def compile_cuda_to_cubin(
     header_path: Path,
     output_path: Path,
     template_instantiations: Optional[List[str]] = None,
     include_paths: Optional[List[Path]] = None,
+    gpu_arch: Optional[str] = None,
 ) -> Path:
     """
     Compile CUDA header to a cubin file using nvcc.
@@ -269,7 +320,15 @@ def compile_cuda_to_cubin(
 
     Raises:
         RuntimeError: If compilation fails
+        subprocess.TimeoutExpired: If TILECPP_COMPILE_TIMEOUT_S expires
+        ValueError: If TILECPP_COMPILE_TIMEOUT_S is not positive and finite
     """
+    compile_timeout = os.environ.get("TILECPP_COMPILE_TIMEOUT_S")
+    if compile_timeout is not None:
+        compile_timeout = float(compile_timeout)
+        if not 0 < compile_timeout < float("inf"):
+            raise ValueError("TILECPP_COMPILE_TIMEOUT_S must be a positive finite number")
+
     # Generate wrapper .cu file content that includes the header
     header_name = header_path.name
     wrapper_source = f"// Auto-generated wrapper for {header_name}\n"
@@ -282,12 +341,13 @@ def compile_cuda_to_cubin(
 
     # Write wrapper .cu file using the same base name as the cubin
     cu_file = output_path.with_suffix(".cu")
+    cu_file.parent.mkdir(parents=True, exist_ok=True)
     with open(cu_file, "w") as f:
         f.write(wrapper_source)
 
     try:
         # Build nvcc command
-        gpu_arch = _get_current_device_arch_flag()
+        gpu_arch = gpu_arch or _get_current_device_arch_flag()
         cmd = [
             NVCC_PATH,
             "-tilecubin",
@@ -305,7 +365,6 @@ def compile_cuda_to_cubin(
 
         for inc_path in all_include_paths:
             cmd.extend(["-I", str(inc_path)])
-
         cmd.append(str(cu_file))
 
         logger.debug(f"Compiling CUDA kernel: {' '.join(cmd)}")
@@ -315,10 +374,27 @@ def compile_cuda_to_cubin(
             source_output_path.write_text(wrapper_source)
             logger.debug(f"Saved source to: {source_output_path}")
 
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as compiler:
+            try:
+                stdout, stderr = compiler.communicate(timeout=compile_timeout)
+                if compiler.returncode:
+                    raise subprocess.CalledProcessError(compiler.returncode, cmd, stdout, stderr)
+            except BaseException:
+                try:
+                    os.killpg(compiler.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                compiler.wait()
+                raise
 
-        if result.stderr:
-            logger.debug(f"nvcc stderr: {result.stderr}")
+        if stderr:
+            logger.debug(f"nvcc stderr: {stderr}")
 
         logger.debug(f"Compiled cubin to: {output_path}")
 
@@ -457,6 +533,7 @@ class TileCppKernel:
         all_params: List[str],
         signature: str,
         cpp_type: str,
+        arch: int,
     ) -> bytes:
         """Compile the kernel and atomically write the cubin to *cubin_path*.
 
@@ -475,6 +552,7 @@ class TileCppKernel:
                 tmp_cubin,
                 template_instantiations=[template_inst],
                 include_paths=self.include_paths,
+                gpu_arch=f"sm_{arch}",
             )
             cubin_bytes = tmp_cubin.read_bytes()
             _atomic_write_bytes(cubin_path, cubin_bytes)
@@ -482,6 +560,20 @@ class TileCppKernel:
             tmp_cubin.unlink(missing_ok=True)
 
         return cubin_bytes
+
+    def compile_artifact(self, dtype, template_params, signature, arch):
+        cpp_type, _ = get_dtype_info(dtype)
+        all_params = _format_template_params(cpp_type, template_params)
+        template_key = "_".join(all_params)
+        source_hash = get_source_hash(self.source_hash + template_key + _compiler_fingerprint())
+        cubin_path = self._make_cubin_path(template_key, arch, source_hash)
+        if is_cache_disabled():
+            return self._compile_kernel(cubin_path, all_params, signature, cpp_type, arch), cubin_path
+        with _FileLock(cubin_path):
+            cubin_bytes = _read_cached_cubin(cubin_path)
+            if cubin_bytes is not None:
+                return cubin_bytes, cubin_path
+            return self._compile_kernel(cubin_path, all_params, signature, cpp_type, arch), cubin_path
 
     def get_kernel(
         self,
@@ -502,14 +594,7 @@ class TileCppKernel:
         """
         cpp_type, scalar_converter = get_dtype_info(dtype)
 
-        # Build template key for caching
-        # Handle boolean parameters specially (Python True/False -> C++ true/false)
-        def to_cpp_param(p):
-            if isinstance(p, bool):
-                return "true" if p else "false"
-            return str(p)
-
-        all_params = [cpp_type] + [to_cpp_param(p) for p in template_params]
+        all_params = _format_template_params(cpp_type, template_params)
         template_key = "_".join(all_params)
 
         # Get device architecture
@@ -554,26 +639,7 @@ class TileCppKernel:
                 if verbose:
                     logger.info(f"[TileCpp] Reloading kernel from in-memory cubin for new context: {cache_key}")
             else:
-                source_hash = get_source_hash(self.source_hash + template_key)
-                cubin_path = self._make_cubin_path(template_key, arch, source_hash)
-
-                if cache_disabled:
-                    if verbose:
-                        logger.info(f"[TileCpp] Cache disabled, recompiling: {cache_key}")
-                    cubin_bytes = self._compile_kernel(cubin_path, all_params, signature, cpp_type)
-                else:
-                    # Use a file lock so only one process compiles a given
-                    # kernel while others wait and reuse the result.
-                    with _FileLock(cubin_path):
-                        if cubin_path.exists():
-                            if verbose:
-                                logger.info(f"[TileCpp] Using on-disk cached cubin: {cache_key}")
-                            cubin_bytes = cubin_path.read_bytes()
-                        else:
-                            if verbose:
-                                logger.info(f"[TileCpp] Compiling kernel: {cache_key}")
-                            cubin_bytes = self._compile_kernel(cubin_path, all_params, signature, cpp_type)
-
+                cubin_bytes, cubin_path = self.compile_artifact(dtype, template_params, signature, arch)
                 mangled_name = get_kernel_name_from_cubin(cubin_bytes, self.kernel_name, cubin_path=str(cubin_path))
 
             # Load kernel from in-memory cubin bytes

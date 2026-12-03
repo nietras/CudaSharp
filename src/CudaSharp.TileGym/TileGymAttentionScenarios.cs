@@ -71,8 +71,9 @@ static class TileGymAttentionScenarios
     static unsafe TileGymBenchmark Sink()
     {
         const string name = "attention_sink_fwd_kernel";
-        var kernel = TileGymKernel.Fixed("attention_sink.cuh", name, "float, 64, 64, 64, false",
-            "float*, float*, float*, float*, float, float*, float*, int, int, int, int, int, int",
+        var kernel = TileGymKernel.Fixed("attention_sink.cuh", name,
+            $"float, float, {Dimension}, 1, {Sequence}, 1, 0, 64, 64, 1, 2, true",
+            "const float*, const float*, const float*, const float*, float*, const int*, float, int, int",
             new TileCppGrid(Sequence / 64), "float,BLOCK_M=64,BLOCK_N=64");
         return new(kernel, (runtime, report) =>
         {
@@ -80,7 +81,7 @@ static class TileGymAttentionScenarios
             using var k = runtime.Allocate<float>(q.Length);
             using var v = runtime.Allocate<float>(q.Length);
             using var sinks = runtime.Allocate<float>(1);
-            using var m = runtime.Allocate<float>(Sequence);
+            using var start = runtime.Allocate<int>(1);
             using var output = runtime.Allocate<float>(q.Length);
             var hq = Values(q.Length, .07f);
             var hk = Values(k.Length, .05f);
@@ -88,29 +89,42 @@ static class TileGymAttentionScenarios
             q.CopyFrom(hq);
             k.CopyFrom(hk);
             v.CopyFrom(hv);
-            sinks.CopyFrom([float.NegativeInfinity]);
+            const float sink = .3f;
+            sinks.CopyFrom([sink]);
+            start.CopyFrom([0]);
             void Launch(CUfunction function, TileCppGrid grid)
             {
                 var pq = q.Pointer;
                 var pk = k.Pointer;
                 var pv = v.Pointer;
                 var ps = sinks.Pointer;
-                var pm = m.Pointer;
                 var po = output.Pointer;
+                var pstart = start.Pointer;
                 var scale = Scale;
-                var start = 0;
-                var z = 1;
-                var h = 1;
-                var nq = Sequence;
-                var nk = Sequence;
-                var bandwidth = 0;
-                var args = stackalloc void*[]
-                {
-                    &pq, &pk, &pv, &ps, &scale, &pm, &po, &start, &z, &h, &nq, &nk, &bandwidth
-                };
+                var batches = 1;
+                var queries = Sequence;
+                var args = stackalloc void*[] { &pq, &pk, &pv, &ps, &po, &pstart, &scale, &batches, &queries };
                 cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream, args, null).Ok();
             }
             var expected = Attention(hq, hk, hv, Sequence, Sequence, Dimension, Scale, true);
+            for (var row = 0; row < Sequence; row++)
+            {
+                var denominator = 0f;
+                for (var column = 0; column <= row; column++)
+                {
+                    var dot = 0f;
+                    for (var dim = 0; dim < Dimension; dim++)
+                    {
+                        dot += hq[row * Dimension + dim] * hk[column * Dimension + dim];
+                    }
+                    denominator += MathF.Exp(dot * Scale);
+                }
+                var factor = denominator / (denominator + MathF.Exp(sink));
+                for (var dim = 0; dim < Dimension; dim++)
+                {
+                    expected[row * Dimension + dim] *= factor;
+                }
+            }
             var run = runtime.Run(kernel, Launch, () => output.Validate(expected, name, 2e-3f, 2e-3f));
             report.Add("attention", $"B=1,H=1,S={Sequence},D={Dimension}",
                 q.ByteLength + k.ByteLength + v.ByteLength + output.ByteLength, run);

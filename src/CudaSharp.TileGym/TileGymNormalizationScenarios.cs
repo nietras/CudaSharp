@@ -8,7 +8,9 @@ static class TileGymNormalizationScenarios
 {
     const int Rows = 16;
     const int Columns = 256;
-    const string Shape = "256x256";
+    const string Shape = "16x256";
+    const float LayerNormEpsilon = .00001f;
+    const float LayerNormWeightShift = .125f;
 
     public static IEnumerable<TileGymBenchmark> Create(TileGymRuntime runtime, TileGymOptions options)
     {
@@ -24,19 +26,16 @@ static class TileGymNormalizationScenarios
     static TileGymBenchmark LayerNorm()
     {
         const string name = "layer_norm_fwd_fused_kernel";
-        var kernel = TileGymKernel.Fixed("layer_norm_legacy.cuh", name, "float, float, float, 256, 256",
+        var kernel = TileGymKernel.Fixed("layer_norm_legacy.cuh", name,
+            "float, float, float, 256, 256, 256, 16, 16, 16",
             "float*, float*, const float*, const float*, float*, float*, float, float", new TileCppGrid(Rows));
         return new(kernel, (runtime, report) =>
         {
-            using var buffers = new LayerNormBuffers(runtime);
-            void Launch(CUfunction function, TileCppGrid grid)
-            {
-                var eps = .00001f;
-                var shift = 0f;
+            using var buffers = new LayerNormBuffers(runtime, LayerNormEpsilon, LayerNormWeightShift);
+            void Launch(CUfunction function, TileCppGrid grid) =>
                 cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
                     buffers.X.Pointer, buffers.Y.Pointer, buffers.W.Pointer, buffers.B.Pointer,
-                    buffers.Mean.Pointer, buffers.Rstd.Pointer, eps, shift).Ok();
-            }
+                    buffers.Mean.Pointer, buffers.Rstd.Pointer, LayerNormEpsilon, LayerNormWeightShift).Ok();
             var run = runtime.Run(kernel, Launch, () => buffers.Y.Validate(buffers.Expected, name, 8e-4f, 8e-4f));
             report.Add("normalization", Shape, buffers.ByteLength, run);
         });
@@ -162,7 +161,7 @@ static class TileGymNormalizationScenarios
 
     sealed class LayerNormBuffers : IDisposable
     {
-        public LayerNormBuffers(TileGymRuntime runtime)
+        public LayerNormBuffers(TileGymRuntime runtime, float eps = .00001f, float weightShift = 0f)
         {
             X = runtime.Allocate<float>(Rows * Columns);
             Y = runtime.Allocate<float>(X.Length);
@@ -181,7 +180,7 @@ static class TileGymNormalizationScenarios
             X.CopyFrom(hx);
             W.CopyFrom(hw);
             B.CopyFrom(hb);
-            Expected = TileGymNormalizationScenarios.LayerNorm(hx, hw, hb, Rows, Columns, .00001f);
+            Expected = TileGymNormalizationScenarios.LayerNorm(hx, hw, hb, Rows, Columns, eps, weightShift);
         }
 
         public CudaBuffer<float> X { get; }
@@ -287,7 +286,7 @@ static class TileGymNormalizationScenarios
 
         return y;
     }
-    static float[] LayerNorm(float[] x, float[] w, float[] b, int rows, int n, float eps)
+    static float[] LayerNorm(float[] x, float[] w, float[] b, int rows, int n, float eps, float weightShift)
     {
         var y = new float[x.Length];
 
@@ -314,7 +313,8 @@ static class TileGymNormalizationScenarios
 
             for (var c = 0; c < n; c++)
             {
-                y[row * n + c] = (x[row * n + c] - mean) * rs * w[c] + b[c];
+                var normalized = (x[row * n + c] - mean) * rs;
+                y[row * n + c] = normalized * (w[c] + weightShift) + b[c];
             }
         }
 
