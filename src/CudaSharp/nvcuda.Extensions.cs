@@ -4,13 +4,27 @@ namespace CudaSharp;
 
 public static partial class nvcuda
 {
+    extension(CUdevice device)
+    {
+        /// <summary>Gets the device's SM architecture encoded as major times ten plus minor.</summary>
+        public int GetArchitecture()
+        {
+            cuDeviceGetAttribute(out var major,
+                CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device).Ok();
+            cuDeviceGetAttribute(out var minor,
+                CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device).Ok();
+            return checked(major * 10 + minor);
+        }
+    }
+
     extension(CUresult result)
     {
         public void Ok()
         {
             if (result != CUresult.CUDA_SUCCESS)
             {
-                Throws.Throw(result, result.ToStringFast());
+                var message = result.ToStringFast();
+                Throws.Throw(result, message);
             }
         }
         public bool IsOk() => result == CUresult.CUDA_SUCCESS;
@@ -126,6 +140,23 @@ public static partial class nvcuda
     }
 
     [SkipLocalsInit]
+    public unsafe static CUresult cuLaunchKernel<T1>(CUfunction function,
+        uint gridDimX, uint gridDimY, uint gridDimZ,
+        uint blockDimX, uint blockDimY, uint blockDimZ,
+        uint sharedMemBytes, CUstream stream,
+        T1 arg1)
+        where T1 : unmanaged
+    {
+        var kernelParams = stackalloc void*[]
+        { &arg1 };
+        return cuLaunchKernel(function,
+            gridDimX, gridDimY, gridDimZ,
+            blockDimX, blockDimY, blockDimZ,
+            sharedMemBytes, stream,
+            kernelParams, null);
+    }
+
+    [SkipLocalsInit]
     public unsafe static CUresult cuLaunchKernel<T1, T2>(CUfunction function,
         uint gridDimX, uint gridDimY, uint gridDimZ,
         uint blockDimX, uint blockDimY, uint blockDimZ,
@@ -218,6 +249,53 @@ public static partial class nvcuda
     {
         var kernelParams = stackalloc void*[]
         { &arg1, &arg2, &arg3, &arg4, &arg5, &arg6 };
+        return cuLaunchKernel(function,
+            gridDimX, gridDimY, gridDimZ,
+            blockDimX, blockDimY, blockDimZ,
+            sharedMemBytes, stream,
+            kernelParams, null);
+    }
+
+    [SkipLocalsInit]
+    public unsafe static CUresult cuLaunchKernel<T1, T2, T3, T4, T5, T6, T7>(CUfunction function,
+        uint gridDimX, uint gridDimY, uint gridDimZ,
+        uint blockDimX, uint blockDimY, uint blockDimZ,
+        uint sharedMemBytes, CUstream stream,
+        T1 arg1, T2 arg2, T3 arg3, T4 arg4, T5 arg5, T6 arg6, T7 arg7)
+        where T1 : unmanaged
+        where T2 : unmanaged
+        where T3 : unmanaged
+        where T4 : unmanaged
+        where T5 : unmanaged
+        where T6 : unmanaged
+        where T7 : unmanaged
+    {
+        var kernelParams = stackalloc void*[]
+        { &arg1, &arg2, &arg3, &arg4, &arg5, &arg6, &arg7 };
+        return cuLaunchKernel(function,
+            gridDimX, gridDimY, gridDimZ,
+            blockDimX, blockDimY, blockDimZ,
+            sharedMemBytes, stream,
+            kernelParams, null);
+    }
+
+    [SkipLocalsInit]
+    public unsafe static CUresult cuLaunchKernel<T1, T2, T3, T4, T5, T6, T7, T8>(CUfunction function,
+        uint gridDimX, uint gridDimY, uint gridDimZ,
+        uint blockDimX, uint blockDimY, uint blockDimZ,
+        uint sharedMemBytes, CUstream stream,
+        T1 arg1, T2 arg2, T3 arg3, T4 arg4, T5 arg5, T6 arg6, T7 arg7, T8 arg8)
+        where T1 : unmanaged
+        where T2 : unmanaged
+        where T3 : unmanaged
+        where T4 : unmanaged
+        where T5 : unmanaged
+        where T6 : unmanaged
+        where T7 : unmanaged
+        where T8 : unmanaged
+    {
+        var kernelParams = stackalloc void*[]
+        { &arg1, &arg2, &arg3, &arg4, &arg5, &arg6, &arg7, &arg8 };
         return cuLaunchKernel(function,
             gridDimX, gridDimY, gridDimZ,
             blockDimX, blockDimY, blockDimZ,

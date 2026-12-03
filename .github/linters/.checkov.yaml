@@ -3,4 +3,6 @@
 quiet: true
 compact: true
 skip-check: CKV_GHA_7
+skip-path:
+  - "(^|/)src-tilecpp(/|$)"
 soft-fail: true

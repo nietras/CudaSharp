@@ -18,7 +18,8 @@ public static class DllResolver
             if (_registered) return;
             try
             {
-                NativeLibrary.SetDllImportResolver(Assembly.GetExecutingAssembly(), OnDllImport);
+                var assembly = Assembly.GetExecutingAssembly();
+                NativeLibrary.SetDllImportResolver(assembly, OnDllImport);
             }
             catch (InvalidOperationException)
             {
@@ -78,7 +79,7 @@ public static class DllResolver
             int maxCudaVersion = GetDriverVersion(assembly, searchPath);
             var cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH") ?? string.Empty;
             {
-                var directories = GetCudaNvrtcSearchPaths(cudaPath).Concat(nativeDirectories).ToArray();
+                var directories = nativeDirectories.Concat(GetCudaNvrtcSearchPaths(cudaPath)).ToArray();
                 foreach (var binPath in directories)
                 {
                     if (!Directory.Exists(binPath))
@@ -131,7 +132,8 @@ public static class DllResolver
                                             .ToList();
                     foreach (var version in versions)
                     {
-                        foreach (var binPath in GetCudaNvrtcSearchPaths(Path.Combine(defaultPath, version!)))
+                        var versionPath = Path.Combine(defaultPath, version!);
+                        foreach (var binPath in GetCudaNvrtcSearchPaths(versionPath))
                         {
                             if (!Directory.Exists(binPath))
                             {
@@ -211,18 +213,36 @@ public static class DllResolver
         }
         else if (libraryName == "nvJitLink")
         {
+            foreach (var nativeDirectory in nativeDirectories)
+            {
+                if (!Directory.Exists(nativeDirectory))
+                {
+                    continue;
+                }
+
+                var dll = Directory.GetFiles(nativeDirectory, "nvJitLink*.dll", SearchOption.AllDirectories)
+                                   .OrderByDescending(Path.GetFileName)
+                                   .FirstOrDefault();
+                if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
+                {
+                    return handle;
+                }
+            }
+
             var cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
             if (!string.IsNullOrEmpty(cudaPath))
             {
-                var binPath = Path.Combine(cudaPath, "bin", "x64");
-                if (Directory.Exists(binPath))
+                foreach (var binPath in GetCudaNvrtcSearchPaths(cudaPath))
                 {
-                    var dll = Directory.GetFiles(binPath, "nvJitLink_*.dll")
-                                       .OrderByDescending(f => f)
-                                       .FirstOrDefault();
-                    if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
+                    if (Directory.Exists(binPath))
                     {
-                        return handle;
+                        var dll = Directory.GetFiles(binPath, "nvJitLink*.dll")
+                                           .OrderByDescending(f => f)
+                                           .FirstOrDefault();
+                        if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
+                        {
+                            return handle;
+                        }
                     }
                 }
             }
@@ -239,18 +259,21 @@ public static class DllResolver
                                             .ToList();
                     foreach (var version in versions)
                     {
-                        var binPath = Path.Combine(defaultPath, version!, "bin", "x64");
-                        if (!Directory.Exists(binPath))
+                        var versionPath = Path.Combine(defaultPath, version!);
+                        foreach (var binPath in GetCudaNvrtcSearchPaths(versionPath))
                         {
-                            continue;
-                        }
+                            if (!Directory.Exists(binPath))
+                            {
+                                continue;
+                            }
 
-                        var dll = Directory.GetFiles(binPath, "nvJitLink_*.dll")
-                                           .OrderByDescending(f => f)
-                                           .FirstOrDefault();
-                        if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
-                        {
-                            return handle;
+                            var dll = Directory.GetFiles(binPath, "nvJitLink*.dll")
+                                               .OrderByDescending(f => f)
+                                               .FirstOrDefault();
+                            if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
+                            {
+                                return handle;
+                            }
                         }
                     }
                 }
@@ -261,7 +284,7 @@ public static class DllResolver
             var nugetPath = Path.Combine(userProfile, ".nuget", "packages");
             if (Directory.Exists(nugetPath))
             {
-                var dll = Directory.GetFiles(nugetPath, "nvJitLink_*.dll", SearchOption.AllDirectories)
+                var dll = Directory.GetFiles(nugetPath, "nvJitLink*.dll", SearchOption.AllDirectories)
                                    .OrderByDescending(Path.GetFileName)
                                    .FirstOrDefault();
                 if (dll != null && NativeLibrary.TryLoad(dll, out var handle))
