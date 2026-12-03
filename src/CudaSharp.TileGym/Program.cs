@@ -14,28 +14,39 @@ var enableAutotuning = true;
 var traceCompilation = false;
 for (var i = 0; i < args.Length; i++)
 {
-    var hasValue = i + 1 < args.Length;
     switch (args[i])
     {
-        case "--device" when hasValue: device = int.Parse(args[++i]); break;
-        case "--elements" when hasValue: options = options with { Elements = int.Parse(args[++i]) }; break;
-        case "--matmul-size" when hasValue: matmul = matmul with { Size = int.Parse(args[++i]) }; break;
-        case "--matmul-warmup" when hasValue: matmul = matmul with { Warmup = int.Parse(args[++i]) }; break;
-        case "--matmul-iterations" when hasValue: matmul = matmul with { Iterations = int.Parse(args[++i]) }; break;
-        case "--matmul-tile-m" when hasValue: matmul = matmul with { TileM = int.Parse(args[++i]) }; break;
-        case "--matmul-tile-n" when hasValue: matmul = matmul with { TileN = int.Parse(args[++i]) }; break;
-        case "--matmul-tile-k" when hasValue: matmul = matmul with { TileK = int.Parse(args[++i]) }; break;
-        case "--matmul-occupancy" when hasValue: matmul = matmul with { Occupancy = int.Parse(args[++i]) }; break;
+        case "--device": device = int.Parse(GetValue(args, ref i)); break;
+        case "--elements": options = options with { Elements = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-size": matmul = matmul with { Size = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-warmup": matmul = matmul with { Warmup = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-iterations": matmul = matmul with { Iterations = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-tile-m": matmul = matmul with { TileM = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-tile-n": matmul = matmul with { TileN = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-tile-k": matmul = matmul with { TileK = int.Parse(GetValue(args, ref i)) }; break;
+        case "--matmul-occupancy": matmul = matmul with { Occupancy = int.Parse(GetValue(args, ref i)) }; break;
         case "--skip-matmul-validation": matmul = matmul with { SkipValidation = true }; break;
-        case "--output" when hasValue: output = args[++i]; break;
-        case "--filter" when hasValue: filter = args[++i]; break;
+        case "--output": output = GetValue(args, ref i); break;
+        case "--filter": filter = GetValue(args, ref i); break;
         case "--list": list = true; break;
         case "--tuning-checks": tuningChecks = true; break;
         case "--no-autotune": enableAutotuning = false; break;
         case "--trace-compilation": traceCompilation = true; break;
+        default: throw new ArgumentException($"Unknown option '{args[i]}'.");
     }
 }
+matmul.Validate();
 options = options with { Matmul = matmul };
+
+static string GetValue(string[] args, ref int index)
+{
+    var option = args[index];
+    if (index + 1 >= args.Length || args[index + 1].StartsWith("--", StringComparison.Ordinal))
+    {
+        throw new ArgumentException($"Option '{option}' requires a value.");
+    }
+    return args[++index];
+}
 
 if (tuningChecks)
 {

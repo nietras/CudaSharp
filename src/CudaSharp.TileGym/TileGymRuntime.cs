@@ -11,7 +11,25 @@ namespace CudaSharp.Tester;
 /// <param name="Warmup">Fixed warmup launch count; requires <paramref name="Iterations" />.</param>
 /// <param name="Iterations">Fixed measured launch count; requires <paramref name="Warmup" />.</param>
 /// <param name="SingleLaunch">Time the first and only launch, for kernels that consume their input.</param>
-readonly record struct TileGymMeasureOptions(int? Warmup = null, int? Iterations = null, bool SingleLaunch = false);
+readonly record struct TileGymMeasureOptions(int? Warmup = null, int? Iterations = null, bool SingleLaunch = false)
+{
+    public void Validate()
+    {
+        if (Warmup.HasValue != Iterations.HasValue)
+        {
+            throw new ArgumentException("Warmup and iteration counts must be supplied together.");
+        }
+        if (Warmup is { } warmup)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(warmup);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(Iterations!.Value);
+            if (SingleLaunch)
+            {
+                throw new ArgumentException("Fixed measurement counts cannot be combined with single-launch measurement.");
+            }
+        }
+    }
+}
 
 /// <summary>Outcome of running one kernel: the selected variant and its measured execution time.</summary>
 sealed record TileGymRun(TileGymKernel Kernel, TileGymSelection Selection, double KernelMilliseconds,
@@ -109,6 +127,7 @@ sealed class TileGymRuntime : IDisposable
     {
         ArgumentNullException.ThrowIfNull(kernel);
         ArgumentNullException.ThrowIfNull(launch);
+        options.Validate();
         var variants = GetVariants(kernel);
         if (options.SingleLaunch)
         {

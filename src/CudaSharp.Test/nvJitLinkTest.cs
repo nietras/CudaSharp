@@ -67,6 +67,16 @@ public class nvJitLinkTest
     }
 
     [TestMethod]
+    public void nvJitLinkTest_PackagedCompilerAndLinkerVersionsMatch()
+    {
+        nvrtcVersion(out var compilerMajor, out var compilerMinor).Ok();
+        nvJitLinkVersion(out var linkerMajor, out var linkerMinor).Ok();
+
+        Assert.AreEqual((uint)compilerMajor, linkerMajor);
+        Assert.AreEqual((uint)compilerMinor, linkerMinor);
+    }
+
+    [TestMethod]
     public void nvJitLinkTest_InvalidPtxProducesDiagnostic()
     {
         var highestArchitecture = GetHighestArchitecture();

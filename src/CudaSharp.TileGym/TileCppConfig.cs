@@ -7,8 +7,9 @@ namespace CudaSharp.TileGym;
 
 /// <summary>Describes one CUDA Tile C++ kernel compilation configuration.</summary>
 /// <remarks>
-/// Compiler hints follow the constraints documented for
-/// <see href="https://docs.nvidia.com/cuda/cutile-python/execution.html#cuda.tile.kernel">CUDA Tile kernels</see>.
+/// The hint fields describe CUDA Tile kernel settings, but <see cref="TileCppCompiler" /> currently rejects
+/// non-default hints rather than silently ignoring them. Configure supported kernel attributes in the source.
+/// See <see href="https://docs.nvidia.com/cuda/cutile-python/execution.html#cuda.tile.kernel">CUDA Tile kernels</see>.
 /// </remarks>
 public sealed class TileCppConfig
 {
@@ -16,10 +17,10 @@ public sealed class TileCppConfig
 
     /// <summary>Creates a CUDA Tile C++ kernel configuration.</summary>
     /// <param name="parameters">Compile-time parameter names and source-level values.</param>
-    /// <param name="numCtas">Number of CTAs in a cluster, or <see langword="null" /> for automatic selection.</param>
-    /// <param name="occupancy">Expected active CTAs per SM, or <see langword="null" /> for automatic selection.</param>
-    /// <param name="optimizationLevel">Tile compiler optimization level.</param>
-    /// <param name="numWorkerWarps">CUDA core worker warps, or <see langword="null" /> for automatic selection.</param>
+    /// <param name="numCtas">Number of CTAs in a cluster, or <see langword="null" /> for no explicit hint.</param>
+    /// <param name="occupancy">Expected active CTAs per SM, or <see langword="null" /> for no explicit hint.</param>
+    /// <param name="optimizationLevel">Requested optimization level; 3 denotes the compiler default.</param>
+    /// <param name="numWorkerWarps">CUDA core worker warps, or <see langword="null" /> for no explicit hint.</param>
     /// <seealso href="https://docs.nvidia.com/cuda/cutile-python/execution.html#cuda.tile.kernel" />
     public TileCppConfig(IEnumerable<KeyValuePair<string, string>> parameters,
         int? numCtas = null, int? occupancy = null, int optimizationLevel = 3, int? numWorkerWarps = null)
@@ -59,7 +60,7 @@ public sealed class TileCppConfig
     /// <summary>Gets the expected active CTAs per SM, or <see langword="null" /> for automatic selection.</summary>
     public int? Occupancy { get; }
 
-    /// <summary>Gets the Tile compiler optimization level.</summary>
+    /// <summary>Gets the requested optimization level; 3 denotes the compiler default.</summary>
     public int OptimizationLevel { get; }
 
     /// <summary>Gets the CUDA core worker warp count, or <see langword="null" /> for automatic selection.</summary>

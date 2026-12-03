@@ -118,6 +118,12 @@ public sealed class TileCppCompiler
         ArgumentNullException.ThrowIfNull(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceName);
         ArgumentNullException.ThrowIfNull(config);
+        if (config.NumCtas is not null || config.Occupancy is not null ||
+            config.OptimizationLevel != 3 || config.NumWorkerWarps is not null)
+        {
+            throw new NotSupportedException("TileCppCompiler does not support non-default configuration hints. " +
+                "Specify supported kernel attributes in the CUDA source instead.");
+        }
 
         using var timing = new TileCppCompilationTiming(timingLabel);
         timing.Step("Build virtual header buffers");

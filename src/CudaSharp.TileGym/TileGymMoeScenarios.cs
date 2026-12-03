@@ -41,10 +41,12 @@ static class TileGymMoeScenarios
             using var sorted = runtime.Allocate<int>(16);
             using var expertIds = runtime.Allocate<int>(4);
             top.CopyFrom(ids);
+            // Stage 1 overwrites the count rows but leaves the leading sentinel row untouched.
+            counts.Clear();
+            cumsum.Clear();
             sorted.CopyFrom([8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8]);
             void Stage1(CUfunction function, TileCppGrid grid)
             {
-                counts.Clear();
                 cuLaunchKernel(function, grid.X, grid.Y, grid.Z, 1, 1, 1, 0, runtime.Stream,
                     top.Pointer, counts.Pointer, numel, tokensPerThread).Ok();
             }

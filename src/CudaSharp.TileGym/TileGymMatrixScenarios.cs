@@ -25,7 +25,7 @@ static class TileGymMatrixScenarios
 
     static TileGymBenchmark Matmul(TileGymRuntime runtime, bool persistent, TileGymMatmulOptions options)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Size);
+        var elementCount = options.Validate();
         var m = options.Size;
         var n = options.Size;
         var k = options.Size;
@@ -40,9 +40,9 @@ static class TileGymMatrixScenarios
         var kernel = TileGymKernel.Tuned(problem.Header, name, signature, problem, candidates);
         return new(kernel, (runtime, report) =>
         {
-            using var a = runtime.Allocate<float>(m * k);
-            using var b = runtime.Allocate<float>(k * n);
-            using var c = runtime.Allocate<float>(m * n);
+            using var a = runtime.Allocate<float>(elementCount);
+            using var b = runtime.Allocate<float>(elementCount);
+            using var c = runtime.Allocate<float>(elementCount);
             var ha = Values(a.Length, .02f);
             var hb = Values(b.Length, .015f);
             a.CopyFrom(ha);

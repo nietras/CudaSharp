@@ -79,7 +79,7 @@ public static class DllResolver
             int maxCudaVersion = GetDriverVersion(assembly, searchPath);
             var cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH") ?? string.Empty;
             {
-                var directories = GetCudaNvrtcSearchPaths(cudaPath).Concat(nativeDirectories).ToArray();
+                var directories = nativeDirectories.Concat(GetCudaNvrtcSearchPaths(cudaPath)).ToArray();
                 foreach (var binPath in directories)
                 {
                     if (!Directory.Exists(binPath))
