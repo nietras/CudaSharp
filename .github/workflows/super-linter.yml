@@ -46,6 +46,6 @@ jobs:
           VALIDATE_MARKDOWN_PRETTIER: false
           VALIDATE_GIT_COMMITLINT: false
           VALIDATE_JSCPD: false
-          FILTER_REGEX_EXCLUDE: "./benchmarks/.*"
+          FILTER_REGEX_EXCLUDE: '(^|/)(benchmarks|src-tilecpp)/'
           # To report GitHub Actions status checks
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
