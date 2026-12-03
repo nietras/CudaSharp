@@ -26,7 +26,9 @@
 ## Workflow
 
 * **Code Quality:** Run `dotnet format` before every commit.
-* **Atomic Commits:** Commit after each successful change or logical unit of work.
+* **Explicit Commit Approval:** NEVER create a commit unless the user explicitly requests it. Leave completed changes uncommitted by default. When a commit is requested, keep it atomic to the requested logical unit of work.
+* **No Local CUDA Toolkit Assumption:** NEVER probe for or depend on a CUDA Toolkit installation on the machine. This repository obtains NVIDIA user-mode libraries and tools from NuGet packages and requires only the NVIDIA display driver to be installed.
+* **NVIDIA API Research:** Use the configured NVIDIA documentation MCP server as the source for CUDA API definitions, headers, samples, and CUDA Tile C++ behavior instead of searching the local machine.
 
 ## Agent Instruction Source
 
@@ -37,6 +39,9 @@
 ## Code Quality and Formatting
 
 * **Adhere to .editorconfig:** Strictly follow the formatting rules defined in the `.editorconfig` file.
+* **Control-Flow Braces:** Always use braces for C# `if`, `else`, `for`, `foreach`, `while`, and `do` bodies, including single-statement bodies, in all new or modified code.
+* **Readable Method Calls:** Prefer named locals when nested method calls make evaluation difficult to follow or debug, especially for side-effectful, expensive, interop, or multi-step calls. This is not a blanket prohibition: short, obvious, side-effect-free calls may remain inline when extracting them would add noise; preserve concise assertions, fluent/LINQ chains, and other idiomatic expressions. For example, split `new TileCppCompilation(nvrtcGetTileIR(program), nvrtcGetLoweredNameString(program, nameExpression))` when the intermediate results aid debugging. If extracting a call, preserve its evaluation point, short-circuit behavior, and deferred execution; do not hoist it across branches or out of a lambda. Chained calls such as `cuLaunchKernel(...).Ok()` are allowed.
+* **Preserve Method Signatures:** When refactoring method bodies, do not change existing method names, return types, parameters, generic parameters, or accessibility.
 * **Clean Formatting:** Avoid adding unnecessary empty lines and ensure proper indentation.
 * **Struct Definitions:** Define `struct` types with multi-line bodies; avoid one-line `struct` declarations.
 * **Method Declarations:** Keep declaration line lengths around 100-120 characters and split long signatures across multiple lines.

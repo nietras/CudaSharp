@@ -6,7 +6,7 @@
 /// <remarks>
 /// NVRTC compiles CUDA C++ source to PTX, CUBIN, LTO IR, or OptiX IR. Starting with CUDA
 /// Toolkit 13.3, it also compiles CUDA Tile C++ kernels declared with <c>__tile_global__</c>
-/// from <c>cuda_tile.h</c> to TileIR; <c>tileiras</c> then assembles TileIR to CUBIN.
+/// from <c>cuda_tile.h</c> to TileIR;
 /// </remarks>
 /// <seealso href="https://docs.nvidia.com/cuda/nvrtc/index.html"/>
 /// <seealso href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-cuda-programming-model.html#writing-tile-kernels"/>
@@ -67,9 +67,9 @@ public static partial class nvrtc
     /// <param name="headers">Header sources.</param>
     /// <param name="includeNames">Header include names.</param>
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    public static partial nvrtcResult nvrtcCreateProgram(out nvrtcProgram prog,
+    public unsafe static partial nvrtcResult nvrtcCreateProgram(out nvrtcProgram prog,
         string src, string name, int numHeaders,
-        in ReadOnlySpan<string> headers, in ReadOnlySpan<string> includeNames);
+        byte** headers, byte** includeNames);
 
     /// <summary>
     /// Destroys the program.

@@ -18,6 +18,7 @@ on:
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
   DOTNET_NOLOGO: true
+  VSTEST_DISABLE_ARTIFACTS_DIRECTORY_VERIFICATION: 1
   NuGetDirectory: ${{ github.workspace }}/nuget
 
 jobs:

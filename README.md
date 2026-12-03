@@ -434,6 +434,9 @@ namespace CudaSharp
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuFuncGetAttribute(out int value, CudaSharp.nvcuda.CUfunction_attribute attribute, CudaSharp.nvcuda.CUfunction function) { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+        [System.Runtime.InteropServices.LibraryImport("nvcuda")]
+        public static CudaSharp.nvcuda.CUresult cuFuncGetName(out System.IntPtr name, CudaSharp.nvcuda.CUfunction function) { }
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuFuncSetAttribute(CudaSharp.nvcuda.CUfunction_attribute attribute, int value, CudaSharp.nvcuda.CUfunction function) { }
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
@@ -508,6 +511,9 @@ namespace CudaSharp
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static unsafe CudaSharp.nvcuda.CUresult cuLaunchKernel(CudaSharp.nvcuda.CUfunction f, uint gridDimX, uint gridDimY, uint gridDimZ, uint blockDimX, uint blockDimY, uint blockDimZ, uint sharedMemBytes, CudaSharp.nvcuda.CUstream hStream, void** kernelParams, void** extra) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
+        public static CudaSharp.nvcuda.CUresult cuLaunchKernel<T1>(CudaSharp.nvcuda.CUfunction function, uint gridDimX, uint gridDimY, uint gridDimZ, uint blockDimX, uint blockDimY, uint blockDimZ, uint sharedMemBytes, CudaSharp.nvcuda.CUstream stream, T1 arg1)
+            where T1 :  unmanaged { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         public static CudaSharp.nvcuda.CUresult cuLaunchKernel<T1, T2>(CudaSharp.nvcuda.CUfunction function, uint gridDimX, uint gridDimY, uint gridDimZ, uint blockDimX, uint blockDimY, uint blockDimZ, uint sharedMemBytes, CudaSharp.nvcuda.CUstream stream, T1 arg1, T2 arg2)
             where T1 :  unmanaged
             where T2 :  unmanaged { }
@@ -537,6 +543,58 @@ namespace CudaSharp
             where T4 :  unmanaged
             where T5 :  unmanaged
             where T6 :  unmanaged { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+        public static CudaSharp.nvcuda.CUresult cuLaunchKernel<T1, T2, T3, T4, T5, T6, T7>(
+                    CudaSharp.nvcuda.CUfunction function,
+                    uint gridDimX,
+                    uint gridDimY,
+                    uint gridDimZ,
+                    uint blockDimX,
+                    uint blockDimY,
+                    uint blockDimZ,
+                    uint sharedMemBytes,
+                    CudaSharp.nvcuda.CUstream stream,
+                    T1 arg1,
+                    T2 arg2,
+                    T3 arg3,
+                    T4 arg4,
+                    T5 arg5,
+                    T6 arg6,
+                    T7 arg7)
+            where T1 :  unmanaged
+            where T2 :  unmanaged
+            where T3 :  unmanaged
+            where T4 :  unmanaged
+            where T5 :  unmanaged
+            where T6 :  unmanaged
+            where T7 :  unmanaged { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+        public static CudaSharp.nvcuda.CUresult cuLaunchKernel<T1, T2, T3, T4, T5, T6, T7, T8>(
+                    CudaSharp.nvcuda.CUfunction function,
+                    uint gridDimX,
+                    uint gridDimY,
+                    uint gridDimZ,
+                    uint blockDimX,
+                    uint blockDimY,
+                    uint blockDimZ,
+                    uint sharedMemBytes,
+                    CudaSharp.nvcuda.CUstream stream,
+                    T1 arg1,
+                    T2 arg2,
+                    T3 arg3,
+                    T4 arg4,
+                    T5 arg5,
+                    T6 arg6,
+                    T7 arg7,
+                    T8 arg8)
+            where T1 :  unmanaged
+            where T2 :  unmanaged
+            where T3 :  unmanaged
+            where T4 :  unmanaged
+            where T5 :  unmanaged
+            where T6 :  unmanaged
+            where T7 :  unmanaged
+            where T8 :  unmanaged { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static unsafe CudaSharp.nvcuda.CUresult cuLaunchKernelEx(in CudaSharp.nvcuda.CUlaunchConfig config, CudaSharp.nvcuda.CUfunction f, void** kernelParams, void** extra) { }
@@ -631,6 +689,8 @@ namespace CudaSharp
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMemcpyHtoDAsync(CudaSharp.nvcuda.CUdeviceptr dstDevice, nint srcHost, nuint bytesize, CudaSharp.nvcuda.CUstream hStream) { }
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
+        public static CudaSharp.nvcuda.CUresult cuMemcpyHtoD_v2(CudaSharp.nvcuda.CUdeviceptr dstDevice, nint srcHost, nuint bytesize) { }
+        [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMemcpyPeer(CudaSharp.nvcuda.CUdeviceptr destination, CudaSharp.nvcuda.CUcontext destinationContext, CudaSharp.nvcuda.CUdeviceptr source, CudaSharp.nvcuda.CUcontext sourceContext, nuint bytes) { }
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMemcpyPeerAsync(CudaSharp.nvcuda.CUdeviceptr destination, CudaSharp.nvcuda.CUcontext destinationContext, CudaSharp.nvcuda.CUdeviceptr source, CudaSharp.nvcuda.CUcontext sourceContext, nuint bytes, CudaSharp.nvcuda.CUstream stream) { }
@@ -660,6 +720,8 @@ namespace CudaSharp
         public static CudaSharp.nvcuda.CUresult cuMemsetD8(CudaSharp.nvcuda.CUdeviceptr dstDevice, byte uc, nuint N) { }
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMemsetD8Async(CudaSharp.nvcuda.CUdeviceptr dstDevice, byte uc, nuint N, CudaSharp.nvcuda.CUstream hStream) { }
+        [System.Runtime.InteropServices.LibraryImport("nvcuda", EntryPoint="cuMemsetD8_v2")]
+        public static CudaSharp.nvcuda.CUresult cuMemsetD8_v2(CudaSharp.nvcuda.CUdeviceptr dstDevice, byte uc, nuint N) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMipmappedArrayCreate(out CudaSharp.nvcuda.CUmipmappedArray mipmappedArray, in CudaSharp.nvcuda.CUDA_ARRAY3D_DESCRIPTOR descriptor, uint numMipmapLevels) { }
@@ -669,8 +731,14 @@ namespace CudaSharp
         [System.Runtime.InteropServices.LibraryImport("nvcuda")]
         public static CudaSharp.nvcuda.CUresult cuMipmappedArrayGetLevel(out CudaSharp.nvcuda.CUarray levelArray, CudaSharp.nvcuda.CUmipmappedArray mipmappedArray, uint level) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
+        [System.Runtime.InteropServices.LibraryImport("nvcuda")]
+        public static CudaSharp.nvcuda.CUresult cuModuleEnumerateFunctions(System.Span<CudaSharp.nvcuda.CUfunction> functions, uint count, CudaSharp.nvcuda.CUmodule module) { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvcuda", StringMarshalling=System.Runtime.InteropServices.StringMarshalling.Utf8)]
         public static CudaSharp.nvcuda.CUresult cuModuleGetFunction(out CudaSharp.nvcuda.CUfunction hfunc, CudaSharp.nvcuda.CUmodule hmod, string name) { }
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+        [System.Runtime.InteropServices.LibraryImport("nvcuda")]
+        public static CudaSharp.nvcuda.CUresult cuModuleGetFunctionCount(out uint count, CudaSharp.nvcuda.CUmodule module) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvcuda", EntryPoint="cuModuleGetGlobal_v2", StringMarshalling=System.Runtime.InteropServices.StringMarshalling.Utf8)]
         public static CudaSharp.nvcuda.CUresult cuModuleGetGlobal(out CudaSharp.nvcuda.CUdeviceptr dptr, out System.UIntPtr bytes, CudaSharp.nvcuda.CUmodule hmod, string name) { }
@@ -1165,6 +1233,8 @@ namespace CudaSharp
             CU_DEVICE_ATTRIBUTE_INTEGRATED = 18,
             CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY = 19,
             CU_DEVICE_ATTRIBUTE_COMPUTE_MODE = 20,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
         }
         public readonly struct CUdeviceptr : System.IEquatable<CudaSharp.nvcuda.CUdeviceptr>
         {
@@ -1733,6 +1803,10 @@ namespace CudaSharp
             [System.Runtime.CompilerServices.FixedBuffer(typeof(byte), 16)]
             public CudaSharp.nvcuda.CUuuid.<bytes>e__FixedBuffer bytes;
         }
+        extension(CudaSharp.nvcuda.CUdevice device)
+        {
+            public int GetArchitecture() { }
+        }
         extension(CudaSharp.nvcuda.CUresult result)
         {
             public void Ok() { }
@@ -1754,7 +1828,8 @@ namespace CudaSharp
         public static CudaSharp.nvrtc.nvrtcResult nvrtcCompileProgram(CudaSharp.nvrtc.nvrtcProgram program, int numOptions, string[] options) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvrtc", StringMarshalling=System.Runtime.InteropServices.StringMarshalling.Utf8)]
-        public static CudaSharp.nvrtc.nvrtcResult nvrtcCreateProgram(out CudaSharp.nvrtc.nvrtcProgram prog, string src, string name, int numHeaders, in System.ReadOnlySpan<string> headers, in System.ReadOnlySpan<string> includeNames) { }
+        public static unsafe CudaSharp.nvrtc.nvrtcResult nvrtcCreateProgram(out CudaSharp.nvrtc.nvrtcProgram prog, string src, string name, int numHeaders, byte** headers, byte** includeNames) { }
+        public static CudaSharp.nvrtc.nvrtcResult nvrtcCreateProgram(out CudaSharp.nvrtc.nvrtcProgram program, string source, string name, int numHeaders, in System.ReadOnlySpan<string> headers, in System.ReadOnlySpan<string> includeNames) { }
         [System.Runtime.CompilerServices.SkipLocalsInit]
         [System.Runtime.InteropServices.LibraryImport("nvrtc")]
         public static CudaSharp.nvrtc.nvrtcResult nvrtcDestroyProgram(ref CudaSharp.nvrtc.nvrtcProgram prog) { }
