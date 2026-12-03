@@ -11,6 +11,29 @@ public unsafe partial class Program
         CudaSource = CudaSourceV1,
         IsHalf = false,
         IsV7Based = false,
+        UsesV1Initialization = true,
+        Conv1FilterCount = 16,
+        Conv1FilterSize = 5,
+        Conv2FilterCount = 16,
+        Conv2FilterSize = 3,
+        Pool2OutSize = 5,
+        HasFC1 = true,
+        FC1Outputs = 256,
+        BatchesPerEpoch = 400,
+        TotalSteps = 400,
+        MaxLR = 0.003f
+    };
+
+    public static readonly NetworkConfig ConfigTile = new()
+    {
+        Name = "TILE",
+        CudaSource = CudaSourceTile,
+        IsHalf = false,
+        IsV7Based = false,
+        UseCustomCudaSource = true,
+        UsesTileKernels = true,
+        UsesV1Initialization = true,
+        BatchSize = 128,
         Conv1FilterCount = 16,
         Conv1FilterSize = 5,
         Conv2FilterCount = 16,
@@ -64,6 +87,7 @@ public unsafe partial class Program
         CudaSource = CudaSourceV4,
         IsHalf = false,
         IsV7Based = false,
+        UsesV1Initialization = true,
         BatchSize = 128,
         Conv1FilterCount = 16,
         Conv1FilterSize = 5,
@@ -474,6 +498,7 @@ public unsafe partial class Program
     public static readonly IReadOnlyList<NetworkConfig> OrderedNetworkConfigs =
     [
         ConfigV1,
+        ConfigTile,
         ConfigV2,
         ConfigV3,
         ConfigV4,

@@ -18,6 +18,8 @@ public sealed class NetworkConfig
     public bool IsHalf { get; init; } = true;
     public bool IsV7Based { get; init; } = false;
     public bool UseCustomCudaSource { get; init; } = false;
+    public bool UsesTileKernels { get; init; }
+    public bool UsesV1Initialization { get; init; }
     public string FC1ForwardKernelName { get; init; } = "fc1_forward";
     public string FC1BackwardKernelName { get; init; } = "fc1_backward";
     public string FC1BackwardWeightsKernelName { get; init; } = "fc1_backward_weights";

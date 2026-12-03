@@ -1,9 +1,13 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks;
+using CudaSharp.TileGym;
 using static CudaSharp.Mnist.MnistDataset;
 using static CudaSharp.nvcuda;
 using static CudaSharp.nvrtc;
@@ -12,7 +16,6 @@ namespace CudaSharp.Mnist;
 
 public partial class Program
 {
-    static int BatchSize = 128;
     const int ClassCount = 10;
     const int ImageRows = 28;
     const int ImageCols = 28;
@@ -127,7 +130,7 @@ public partial class Program
 
     unsafe static (NetworkConfig Config, double MeanAccuracy, double MeanTime) RunConfig(string dataDir, NetworkConfig activeConfig, bool profile)
     {
-        BatchSize = activeConfig.BatchSize;
+        var batchSize = activeConfig.BatchSize;
         double meanAcc = 0.0;
         double meanTime = 0.0;
         CuInit.EnsureInit();
@@ -165,10 +168,10 @@ public partial class Program
         if (testImagesLoaded != testLabelsLoaded)
             throw new InvalidOperationException($"Test image/label count mismatch: {testImagesLoaded} != {testLabelsLoaded}");
 
-        var trainBatchesPerEpoch = DivideRoundUp(trainImagesLoaded, BatchSize);
-        var testStepCount = DivideRoundUp(testImagesLoaded, BatchSize);
-        var paddedTrainImageCount = trainBatchesPerEpoch * BatchSize;
-        var paddedTestImageCount = testStepCount * BatchSize;
+        var trainBatchesPerEpoch = DivideRoundUp(trainImagesLoaded, batchSize);
+        var testStepCount = DivideRoundUp(testImagesLoaded, batchSize);
+        var paddedTrainImageCount = trainBatchesPerEpoch * batchSize;
+        var paddedTestImageCount = testStepCount * batchSize;
 
         var h_trainImages = PackImages(RepeatToCount(h_trainImageBytes, paddedTrainImageCount));
         var h_trainLabels = RepeatToCount(h_trainLabelsRaw, paddedTrainImageCount);
@@ -214,10 +217,48 @@ public partial class Program
             }
 
             byte[]? ptx = null;
+            Dictionary<string, string>? tileEntryPoints = null;
             byte** optionPointers = stackalloc byte*[32]; // Max 32 options, moved out of the loop to prevent stack overflow
-            while (true)
+            if (activeConfig.UsesTileKernels)
             {
-                var optionsList = new System.Collections.Generic.List<string>
+                var parameters = new Dictionary<string, string>
+                {
+                    ["BATCH_SIZE"] = activeConfig.BatchSize.ToString(CultureInfo.InvariantCulture),
+                    ["BATCHES_PER_EPOCH"] = trainBatchesPerEpoch.ToString(CultureInfo.InvariantCulture),
+                    ["TOTAL_STEPS"] = activeConfig.TotalSteps.ToString(CultureInfo.InvariantCulture),
+                    ["MAX_LR"] = activeConfig.MaxLR.ToString("0.0##########", CultureInfo.InvariantCulture) + "f",
+                    ["FC1_OUTPUTS"] = activeConfig.FC1Outputs.ToString(CultureInfo.InvariantCulture),
+                    ["FC1_INPUTS"] = activeConfig.FC1Inputs.ToString(CultureInfo.InvariantCulture),
+                    ["CONV1_CHUNKS"] = conv1Chunks.ToString(CultureInfo.InvariantCulture),
+                    ["CONV2_CHUNKS"] = conv2Chunks.ToString(CultureInfo.InvariantCulture)
+                };
+                var tileCompiler = new TileCppCompiler(archMajor * 10 + archMinor);
+                var kernelNames = new[]
+                {
+                    "clear_gradient", "conv1_forward", "conv2_forward", "fc1_forward", "fc2_forward",
+                    "fc2_backward", "fc1_backward", "fc1_backward_weights", "conv2_backward",
+                    "conv1_backward", "adam_update"
+                };
+                var nameExpressions = kernelNames.Select(static name => $"&{name}").ToArray();
+                var compilation = tileCompiler.CompileKernels(
+                    cudaSourceStr, "mnist_tile_kernels.cu", nameExpressions,
+                    new TileCppConfig(parameters));
+                ptx = compilation.TileIr;
+                tileEntryPoints = compilation.EntryPoints
+                    .ToDictionary(static entry => entry.Key[1..], static entry => entry.Value);
+                Console.WriteLine($"[JIT] Successfully compiled TileIR for sm_{archMajor}{archMinor}!");
+                Console.WriteLine("[DEVICE] Creating CUDA context and command stream...");
+                cuCtxCreate(out context, CUctx_flags.CU_CTX_SCHED_SPIN, device).Ok();
+                cuCtxSetCurrent(context).Ok();
+                cuStreamCreate(out stream, 0).Ok();
+                cuModuleLoadData(out module, ptx).Ok();
+                Console.WriteLine("[JIT] Successfully loaded TileIR module!");
+            }
+            else
+            {
+                while (true)
+                {
+                    var optionsList = new System.Collections.Generic.List<string>
                 {
                     $"--gpu-architecture=compute_{archMajor}{archMinor}",
                     "--std=c++17",
@@ -236,97 +277,102 @@ public partial class Program
                     $"-DPOOL2_SIZE={activeConfig.Pool2OutSize}",
                     $"-DWEIGHT_DECAY={(activeConfig.HasWeightDecay ? activeConfig.WeightDecayRate : 0.0f).ToString("0.0##########", System.Globalization.CultureInfo.InvariantCulture)}f"
                 };
-                var includePath = ResolveCudaIncludePath();
-                if (!string.IsNullOrEmpty(includePath))
-                {
-                    optionsList.Add($"-I{includePath}");
-                }
-
-                var options = optionsList.ToArray();
-                var optionBytes = new byte[options.Length][];
-                for (var i = 0; i < options.Length; i++)
-                {
-                    optionBytes[i] = Encoding.UTF8.GetBytes($"{options[i]}\0");
-                    fixed (byte* optPtr = optionBytes[i])
+                    var includePath = ResolveCudaIncludePath();
+                    if (!string.IsNullOrEmpty(includePath))
                     {
-                        optionPointers[i] = optPtr;
+                        optionsList.Add($"-I{includePath}");
                     }
-                }
 
-                nvrtcCreateProgram(out program, cudaSourceStr, "mnist_kernels", 0, [], []).Ok();
-                var compileResult = nvrtcCompileProgram(program, options.Length, optionPointers);
-                if (compileResult.IsError())
-                {
-                    nvrtcGetProgramLogSize(program, out var logSize).Ok();
-                    var logBuffer = new byte[logSize];
-                    nvrtcGetProgramLog(program, logBuffer).Ok();
-                    var logStr = Encoding.UTF8.GetString(logBuffer);
+                    var options = optionsList.ToArray();
+                    var optionBytes = new byte[options.Length][];
+                    for (var i = 0; i < options.Length; i++)
+                    {
+                        optionBytes[i] = Encoding.UTF8.GetBytes($"{options[i]}\0");
+                        fixed (byte* optPtr = optionBytes[i])
+                        {
+                            optionPointers[i] = optPtr;
+                        }
+                    }
+
+                    nvrtcCreateProgram(out program, cudaSourceStr, "mnist_kernels", 0, [], []).Ok();
+                    var compileResult = nvrtcCompileProgram(program, options.Length, optionPointers);
+                    if (compileResult.IsError())
+                    {
+                        nvrtcGetProgramLogSize(program, out var logSize).Ok();
+                        var logBuffer = new byte[logSize];
+                        nvrtcGetProgramLog(program, logBuffer).Ok();
+                        var logStr = Encoding.UTF8.GetString(logBuffer);
+                        nvrtcDestroyProgram(ref program).Ok();
+                        throw new InvalidOperationException($"NVRTC Compilation failed:\n{logStr}");
+                    }
+
+                    nvrtcGetPTXSize(program, out var ptxSize).Ok();
+                    ptx = new byte[ptxSize];
+                    nvrtcGetPTX(program, ptx).Ok();
                     nvrtcDestroyProgram(ref program).Ok();
-                    throw new InvalidOperationException($"NVRTC Compilation failed:\n{logStr}");
-                }
+                    program = default;
 
-                nvrtcGetPTXSize(program, out var ptxSize).Ok();
-                ptx = new byte[ptxSize];
-                nvrtcGetPTX(program, ptx).Ok();
-                nvrtcDestroyProgram(ref program).Ok();
-                program = default;
+                    if (context == default)
+                    {
+                        Console.WriteLine("[DEVICE] Creating CUDA context and command stream...");
+                        cuCtxCreate(out context, CUctx_flags.CU_CTX_SCHED_SPIN, device).Ok();
+                        cuCtxSetCurrent(context).Ok();
+                        cuStreamCreate(out stream, 0).Ok();
+                    }
 
-                if (context == default)
-                {
-                    Console.WriteLine("[DEVICE] Creating CUDA context and command stream...");
-                    cuCtxCreate(out context, CUctx_flags.CU_CTX_SCHED_SPIN, device).Ok();
-                    cuCtxSetCurrent(context).Ok();
-                    cuStreamCreate(out stream, 0).Ok();
-                }
+                    var loadResult = cuModuleLoadData(out module, ptx);
+                    if (loadResult == CUresult.CUDA_SUCCESS)
+                    {
+                        Console.WriteLine($"[JIT] Successfully compiled and loaded module for compute_{archMajor}{archMinor}!");
+                        break;
+                    }
 
-                var loadResult = cuModuleLoadData(out module, ptx);
-                if (loadResult == CUresult.CUDA_SUCCESS)
-                {
-                    Console.WriteLine($"[JIT] Successfully compiled and loaded module for compute_{archMajor}{archMinor}!");
-                    break;
-                }
+                    Console.WriteLine($"[JIT] Warning: Failed to load module for compute_{archMajor}{archMinor} (result: {loadResult}). Retrying with a lower architecture target...");
 
-                Console.WriteLine($"[JIT] Warning: Failed to load module for compute_{archMajor}{archMinor} (result: {loadResult}). Retrying with a lower architecture target...");
-
-                if (archMajor >= 12)
-                {
-                    archMajor = 9;
-                    archMinor = 0;
-                }
-                else if (archMajor == 9)
-                {
-                    archMajor = 8;
-                    archMinor = 9;
-                }
-                else if (archMajor == 8 && archMinor == 9)
-                {
-                    archMajor = 8;
-                    archMinor = 6;
-                }
-                else if (archMajor == 8 && archMinor == 6)
-                {
-                    archMajor = 7;
-                    archMinor = 5;
-                }
-                else
-                {
-                    loadResult.Ok();
+                    if (archMajor >= 12)
+                    {
+                        archMajor = 9;
+                        archMinor = 0;
+                    }
+                    else if (archMajor == 9)
+                    {
+                        archMajor = 8;
+                        archMinor = 9;
+                    }
+                    else if (archMajor == 8 && archMinor == 9)
+                    {
+                        archMajor = 8;
+                        archMinor = 6;
+                    }
+                    else if (archMajor == 8 && archMinor == 6)
+                    {
+                        archMajor = 7;
+                        archMinor = 5;
+                    }
+                    else
+                    {
+                        loadResult.Ok();
+                    }
                 }
             }
 
             var isTrainingTrue = 1;
             var isTrainingFalse = 0;
+            string GetKernelEntryPoint(string name) =>
+                tileEntryPoints is not null && tileEntryPoints.TryGetValue(name, out var loweredName)
+                    ? loweredName
+                    : name;
 
-            cuModuleGetFunction(out var f_clear, module, "clear_gradient").Ok();
-            cuModuleGetFunction(out var f_conv1, module, "conv1_forward").Ok();
-            cuModuleGetFunction(out var f_conv2, module, "conv2_forward").Ok();
-            cuModuleGetFunction(out var f_fc2, module, "fc2_forward").Ok();
+            cuModuleGetFunction(out var f_clear, module, GetKernelEntryPoint("clear_gradient")).Ok();
+            cuModuleGetFunction(out var f_conv1, module, GetKernelEntryPoint("conv1_forward")).Ok();
+            cuModuleGetFunction(out var f_conv2, module, GetKernelEntryPoint("conv2_forward")).Ok();
+            cuModuleGetFunction(out var f_fc2, module, GetKernelEntryPoint("fc2_forward")).Ok();
 
-            cuModuleGetFunction(out var f_fc2_bwd, module, "fc2_backward").Ok();
-            cuModuleGetFunction(out var f_conv2_bwd, module, "conv2_backward").Ok();
-            cuModuleGetFunction(out var f_conv1_bwd, module, "conv1_backward").Ok();
+            cuModuleGetFunction(out var f_fc2_bwd, module, GetKernelEntryPoint("fc2_backward")).Ok();
+            cuModuleGetFunction(out var f_conv2_bwd, module, GetKernelEntryPoint("conv2_backward")).Ok();
+            cuModuleGetFunction(out var f_conv1_bwd, module, GetKernelEntryPoint("conv1_backward")).Ok();
 
-            cuModuleGetFunction(out var f_adam, module, "adam_update").Ok();
+            cuModuleGetFunction(out var f_adam, module, GetKernelEntryPoint("adam_update")).Ok();
             CUfunction f_quantize_all = default;
             if (activeConfig.Name == "FP4")
             {
@@ -342,9 +388,10 @@ public partial class Program
             CUfunction f_fc1 = default, f_fc1_bwd = default, f_fc1_bwd_weights = default;
             if (activeConfig.HasFC1)
             {
-                cuModuleGetFunction(out f_fc1, module, activeConfig.FC1ForwardKernelName).Ok();
-                cuModuleGetFunction(out f_fc1_bwd, module, activeConfig.FC1BackwardKernelName).Ok();
-                cuModuleGetFunction(out f_fc1_bwd_weights, module, activeConfig.FC1BackwardWeightsKernelName).Ok();
+                cuModuleGetFunction(out f_fc1, module, GetKernelEntryPoint(activeConfig.FC1ForwardKernelName)).Ok();
+                cuModuleGetFunction(out f_fc1_bwd, module, GetKernelEntryPoint(activeConfig.FC1BackwardKernelName)).Ok();
+                cuModuleGetFunction(out f_fc1_bwd_weights, module,
+                    GetKernelEntryPoint(activeConfig.FC1BackwardWeightsKernelName)).Ok();
             }
 
             var conv1BlockX = (uint)activeConfig.Pool1OutSize;
@@ -363,25 +410,25 @@ public partial class Program
             var testImagesSize = (nuint)((nint)h_testImages.FlattenedLength * sizeof(uint));
             var testLabelsSize = (nuint)((nint)h_testLabels.FlattenedLength * sizeof(byte));
 
-            var conv1OutSize = (nuint)(BatchSize * activeConfig.Conv1OutPerSample);
-            var conv1UnpooledSize = (nuint)(BatchSize * activeConfig.Conv1UnpooledPerSample);
-            var conv2OutSize = (nuint)(BatchSize * activeConfig.Conv2OutPerSample);
-            var conv2UnpooledSize = (nuint)(BatchSize * activeConfig.Conv2UnpooledPerSample);
+            var conv1OutSize = (nuint)(batchSize * activeConfig.Conv1OutPerSample);
+            var conv1UnpooledSize = (nuint)(batchSize * activeConfig.Conv1UnpooledPerSample);
+            var conv2OutSize = (nuint)(batchSize * activeConfig.Conv2OutPerSample);
+            var conv2UnpooledSize = (nuint)(batchSize * activeConfig.Conv2UnpooledPerSample);
 
             nuint fc1OutSize = 0;
             nuint fc1UnpooledSize = 0;
             if (activeConfig.HasFC1)
             {
                 var fc1OutCount = activeConfig.FC1OutputElementsOverride ?? activeConfig.FC1Outputs;
-                fc1OutSize = (nuint)(BatchSize * fc1OutCount);
+                fc1OutSize = (nuint)(batchSize * fc1OutCount);
                 if (activeConfig.IsHalf)
                 {
-                    fc1UnpooledSize = (nuint)(BatchSize * fc1OutCount);
+                    fc1UnpooledSize = (nuint)(batchSize * fc1OutCount);
                 }
             }
-            var fc2OutSize = (nuint)(BatchSize * 10);
+            var fc2OutSize = (nuint)(batchSize * 10);
 
-            var conv1OutGradSize = (nuint)(BatchSize * activeConfig.Conv1OutPerSample);
+            var conv1OutGradSize = (nuint)(batchSize * activeConfig.Conv1OutPerSample);
 
             nuint fc2InGradSize = 0;
             nuint conv2OutGradSize = 0;
@@ -390,22 +437,22 @@ public partial class Program
 
             if (activeConfig.UsesPooledConv2AsFc1Input)
             {
-                fc2InGradSize = (nuint)(BatchSize * activeConfig.FC2Inputs);
-                conv2OutGradSize = (nuint)(BatchSize * activeConfig.Conv2OutPerSample);
-                fc1OutGradSize = (nuint)(BatchSize * (activeConfig.FC1OutputElementsOverride ?? activeConfig.FC1Outputs));
+                fc2InGradSize = (nuint)(batchSize * activeConfig.FC2Inputs);
+                conv2OutGradSize = (nuint)(batchSize * activeConfig.Conv2OutPerSample);
+                fc1OutGradSize = (nuint)(batchSize * (activeConfig.FC1OutputElementsOverride ?? activeConfig.FC1Outputs));
                 if (activeConfig.RequiresIntermediateGradBuffer)
                 {
-                    arenaIntermediateGradSize = (nuint)(BatchSize * activeConfig.Conv2OutPerSample);
+                    arenaIntermediateGradSize = (nuint)(batchSize * activeConfig.Conv2OutPerSample);
                 }
             }
             else if (activeConfig.HasFC1)
             {
-                fc1OutGradSize = (nuint)(BatchSize * activeConfig.FC1Outputs);
-                conv2OutGradSize = (nuint)(BatchSize * activeConfig.FC1Inputs);
+                fc1OutGradSize = (nuint)(batchSize * activeConfig.FC1Outputs);
+                conv2OutGradSize = (nuint)(batchSize * activeConfig.FC1Inputs);
             }
             else
             {
-                fc2InGradSize = (nuint)(BatchSize * activeConfig.FC2Inputs);
+                fc2InGradSize = (nuint)(batchSize * activeConfig.FC2Inputs);
             }
 
             var stepSize = (nuint)sizeof(int);
@@ -594,6 +641,13 @@ public partial class Program
             Console.WriteLine("[GRAPH] Capturing training loop into a single optimized CUDA Graph...");
 
             cuGraphCreate(out var epochGraph, 0).Ok();
+            CUgraphNode AddConfiguredKernelNode(
+                CUgraph graph, ReadOnlySpan<CUgraphNode> dependencies, CUfunction function,
+                uint gridX, uint gridY, uint gridZ,
+                uint blockX, uint blockY, uint blockZ,
+                void*[] args) => AddKernelNode(graph, dependencies, function,
+                    gridX, gridY, gridZ, blockX, blockY, blockZ,
+                    args, activeConfig.UsesTileKernels);
 
             var trainStepCount = activeConfig.TotalSteps;
 
@@ -695,16 +749,16 @@ public partial class Program
             {
                 var depsClear = step == 0
                     ? Array.Empty<CUgraphNode>() : [lastNode];
-                lastNode = AddKernelNode(epochGraph, depsClear, f_clear,
+                lastNode = AddConfiguredKernelNode(epochGraph, depsClear, f_clear,
                     (uint)((conv1OutGradSize + 255) / 256), 1u, 1u,
                     256u, 1u, 1u, clearGradParams);
 
                 if (activeConfig.RequiresIntermediateGradBuffer)
                 {
                     currentDependencies[0] = lastNode;
-                    var intermediateGradSize = BatchSize * activeConfig.Conv2OutPerSample;
+                    var intermediateGradSize = batchSize * activeConfig.Conv2OutPerSample;
                     var clearIntermediateParams = new void*[] { &d_intermediateGrad, &intermediateGradSize };
-                    lastNode = AddKernelNode(epochGraph, currentDependencies, f_clear,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies, f_clear,
                         (uint)((intermediateGradSize + 255) / 256), 1u, 1u,
                         256u, 1u, 1u, clearIntermediateParams);
                 }
@@ -712,13 +766,13 @@ public partial class Program
                 if (activeConfig.Name != "V5")
                 {
                     currentDependencies[0] = lastNode;
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
-                        f_conv1, (uint)BatchSize, (uint)conv1FilterCount, 1u,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                        f_conv1, (uint)batchSize, (uint)conv1FilterCount, 1u,
                         conv1BlockX, conv1BlockY, 1u, conv1Params);
 
                     currentDependencies[0] = lastNode;
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
-                        f_conv2, (uint)BatchSize, 1u, 1u,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                        f_conv2, (uint)batchSize, 1u, 1u,
                         256u, 1u, 1u, conv2Params);
                 }
 
@@ -726,28 +780,28 @@ public partial class Program
                 {
                     currentDependencies[0] = lastNode;
                     var fc1BlockSize = activeConfig.UsesPooledConv2AsFc1Input ? (uint)activeConfig.FC2Inputs : (activeConfig.IsHalf ? (uint)activeConfig.FC1Inputs : 128u);
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
-                        f_fc1, (uint)BatchSize, 1u, 1u,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                        f_fc1, (uint)batchSize, 1u, 1u,
                         fc1BlockSize, 1u, 1u, fc1Params);
                 }
 
 
 
                 currentDependencies[0] = lastNode;
-                lastNode = AddKernelNode(epochGraph, currentDependencies,
-                    f_fc2, (uint)BatchSize, 1u, 1u,
+                lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                    f_fc2, (uint)batchSize, 1u, 1u,
                     fc2BlockSize, 1u, 1u, fc2Params);
 
                 currentDependencies[0] = lastNode;
-                lastNode = AddKernelNode(epochGraph, currentDependencies,
-                    f_fc2_bwd, (uint)BatchSize, 1u, 1u,
+                lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                    f_fc2_bwd, (uint)batchSize, 1u, 1u,
                     fc2BlockSize, 1u, 1u, fc2BwdParams);
 
                 if (activeConfig.IsV7Based)
                 {
                     currentDependencies[0] = lastNode;
                     var fc2BwdWGridX = (uint)activeConfig.FC2Inputs;
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                         f_fc2_bwd_weights, fc2BwdWGridX, 1u, 1u,
                         128u, 1u, 1u, fc2BwdWeightsParams);
                 }
@@ -757,20 +811,20 @@ public partial class Program
                     currentDependencies[0] = lastNode;
                     if (activeConfig.UsesPooledConv2AsFc1Input)
                     {
-                        lastNode = AddKernelNode(epochGraph, currentDependencies,
-                            f_fc1_bwd, (uint)BatchSize, 1u, 1u,
+                        lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                            f_fc1_bwd, (uint)batchSize, 1u, 1u,
                             (uint)activeConfig.FC2Inputs, 1u, 1u, fc1BwdParams);
                     }
                     else if (activeConfig.Name == "V5")
                     {
-                        lastNode = AddKernelNode(epochGraph, currentDependencies,
+                        lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                             f_fc1_bwd, 1u, 1u, 1u,
                             128u, 1u, 1u, fc1BwdParams);
                     }
                     else
                     {
-                        lastNode = AddKernelNode(epochGraph, currentDependencies,
-                            f_fc1_bwd, (uint)BatchSize, 1u, 1u,
+                        lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
+                            f_fc1_bwd, (uint)batchSize, 1u, 1u,
                             256u, 1u, 1u, fc1BwdParams);
                     }
 
@@ -779,25 +833,25 @@ public partial class Program
                         currentDependencies[0] = lastNode;
                         if (activeConfig.IsHalf)
                         {
-                            lastNode = AddKernelNode(epochGraph, currentDependencies,
+                            lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                                 f_fc1_bwd_weights, (uint)activeConfig.FC1Inputs, 1u, 1u,
                                 64u, 1u, 1u, fc1BwdWeightsParams);
                         }
                         else if (activeConfig.Name == "V5")
                         {
-                            lastNode = AddKernelNode(epochGraph, currentDependencies,
+                            lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                                 f_fc1_bwd_weights, 784u, 1u, 1u,
                                 128u, 1u, 1u, fc1BwdWeightsParams);
                         }
-                        else if (activeConfig.Name == "V1" || activeConfig.Name == "V4")
+                        else if (activeConfig.UsesV1Initialization)
                         {
-                            lastNode = AddKernelNode(epochGraph, currentDependencies,
+                            lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                                 f_fc1_bwd_weights, 400u, 1u, 1u,
                                 32u, 1u, 1u, fc1BwdWeightsParams);
                         }
                         else
                         {
-                            lastNode = AddKernelNode(epochGraph, currentDependencies,
+                            lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                                 f_fc1_bwd_weights, 8u, 8u, (uint)fc1Chunks,
                                 128u, 1u, 1u, fc1BwdWeightsParams);
                         }
@@ -807,26 +861,26 @@ public partial class Program
                 if (activeConfig.Name != "V5")
                 {
                     currentDependencies[0] = lastNode;
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                         f_conv2_bwd, (uint)conv2FilterCount * (uint)conv2Chunks, 1u, 1u,
                         128u, 1u, 1u, conv2BwdParams);
 
                     if (activeConfig.UsesPooledConv2AsFc1Input)
                     {
                         currentDependencies[0] = lastNode;
-                        lastNode = AddKernelNode(epochGraph, currentDependencies,
+                        lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                             f_fc1_bwd_weights, (uint)conv2FilterCount * (uint)conv2Chunks, 1u, 1u,
                             128u, 1u, 1u, fc1BwdWeightsParams);
                     }
 
                     currentDependencies[0] = lastNode;
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                         f_conv1_bwd, (uint)conv1FilterCount * (uint)conv1Chunks, 1u, 1u,
                         conv1BwdBlockX, conv1BwdBlockY, 1u, conv1BwdParams);
                 }
 
                 currentDependencies[0] = lastNode;
-                lastNode = AddKernelNode(epochGraph, currentDependencies,
+                lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                     f_adam, (uint)((totalParamElements + 255) / 256), 1u, 1u,
                     256u, 1u, 1u, adamParams);
 
@@ -834,7 +888,7 @@ public partial class Program
                 {
                     currentDependencies[0] = lastNode;
                     var quantizeAllParams = new void*[] { &d_allParams, &d_quantParams };
-                    lastNode = AddKernelNode(epochGraph, currentDependencies,
+                    lastNode = AddConfiguredKernelNode(epochGraph, currentDependencies,
                         f_quantize_all, (uint)((totalParamElements + 255) / 256), 1u, 1u,
                         256u, 1u, 1u, quantizeAllParams);
                 }
@@ -856,8 +910,8 @@ public partial class Program
             int[] seedsToTry = [42, 1337, 7, 100, 2026, 12345, 999, 8888,
                 12, 1111, 19, 37, 73, 97, 101, 223, 317, 503, 709, 883];
 
-            var h_fcOut = new float[BatchSize * ClassCount];
-            var h_fcOutHalf = new Half[BatchSize * ClassCount];
+            var h_fcOut = new float[batchSize * ClassCount];
+            var h_fcOutHalf = new Half[batchSize * ClassCount];
 
             var argsTestConv1 = stackalloc void*[]
             {
@@ -944,7 +998,11 @@ public partial class Program
                         fixed (void** pArgs = args)
                         {
                             cuEventRecord(startEvent, stream).Ok();
-                            cuLaunchKernel(function, gridX, gridY, gridZ, blockX, blockY, blockZ, 0u, stream, pArgs, null).Ok();
+                            cuLaunchKernel(function, gridX, gridY, gridZ,
+                                activeConfig.UsesTileKernels ? 1u : blockX,
+                                activeConfig.UsesTileKernels ? 1u : blockY,
+                                activeConfig.UsesTileKernels ? 1u : blockZ,
+                                0u, stream, pArgs, null).Ok();
                             cuEventRecord(stopEvent, stream).Ok();
                             cuStreamSynchronize(stream).Ok();
                             float ms;
@@ -958,26 +1016,26 @@ public partial class Program
                         clearTimes.Add(MeasureKernel(f_clear, (uint)((conv1OutGradSize + 255) / 256), 1u, 1u, 256u, 1u, 1u, clearGradParams));
                         if (activeConfig.Name == "V8")
                         {
-                            var intermediateGradSize = BatchSize * 3136;
+                            var intermediateGradSize = batchSize * 3136;
                             var clearIntermediateParams = new void*[] { &d_intermediateGrad, &intermediateGradSize };
                             clearTimes.Add(MeasureKernel(f_clear, (uint)((intermediateGradSize + 255) / 256), 1u, 1u, 256u, 1u, 1u, clearIntermediateParams));
                         }
 
                         if (activeConfig.Name != "V5")
                         {
-                            conv1Times.Add(MeasureKernel(f_conv1, (uint)BatchSize, (uint)conv1FilterCount, 1u, conv1BlockX, conv1BlockY, 1u, conv1Params));
-                            conv2Times.Add(MeasureKernel(f_conv2, (uint)BatchSize, 1u, 1u, 256u, 1u, 1u, conv2Params));
+                            conv1Times.Add(MeasureKernel(f_conv1, (uint)batchSize, (uint)conv1FilterCount, 1u, conv1BlockX, conv1BlockY, 1u, conv1Params));
+                            conv2Times.Add(MeasureKernel(f_conv2, (uint)batchSize, 1u, 1u, 256u, 1u, 1u, conv2Params));
                         }
 
                         if (activeConfig.HasFC1)
                         {
                             var fc1FwdBlockSize = activeConfig.Name == "V8" ? 784u : (activeConfig.IsHalf ? (uint)activeConfig.FC1Inputs : 128u);
-                            fc1Times.Add(MeasureKernel(f_fc1, (uint)BatchSize, 1u, 1u, fc1FwdBlockSize, 1u, 1u, fc1Params));
+                            fc1Times.Add(MeasureKernel(f_fc1, (uint)batchSize, 1u, 1u, fc1FwdBlockSize, 1u, 1u, fc1Params));
                         }
 
-                        fc2Times.Add(MeasureKernel(f_fc2, (uint)BatchSize, 1u, 1u, fc2BlockSize, 1u, 1u, fc2Params));
+                        fc2Times.Add(MeasureKernel(f_fc2, (uint)batchSize, 1u, 1u, fc2BlockSize, 1u, 1u, fc2Params));
 
-                        fc2BwdTimes.Add(MeasureKernel(f_fc2_bwd, (uint)BatchSize, 1u, 1u, fc2BlockSize, 1u, 1u, fc2BwdParams));
+                        fc2BwdTimes.Add(MeasureKernel(f_fc2_bwd, (uint)batchSize, 1u, 1u, fc2BlockSize, 1u, 1u, fc2BwdParams));
 
                         if (activeConfig.IsV7Based)
                         {
@@ -989,12 +1047,12 @@ public partial class Program
                         {
                             if (activeConfig.Name == "V8")
                             {
-                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)BatchSize, 1u, 1u, 784u, 1u, 1u, fc1BwdParams));
+                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)batchSize, 1u, 1u, 784u, 1u, 1u, fc1BwdParams));
                                 fc1BwdWTimes.Add(MeasureKernel(f_fc1_bwd_weights, (uint)conv2FilterCount * (uint)conv2Chunks, 1u, 1u, 128u, 1u, 1u, fc1BwdWeightsParams));
                             }
                             else if (activeConfig.IsHalf)
                             {
-                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)BatchSize, 1u, 1u, (uint)activeConfig.FC1Inputs, 1u, 1u, fc1BwdParams));
+                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)batchSize, 1u, 1u, (uint)activeConfig.FC1Inputs, 1u, 1u, fc1BwdParams));
                                 fc1BwdWTimes.Add(MeasureKernel(f_fc1_bwd_weights, (uint)activeConfig.FC1Inputs, 1u, 1u, 64u, 1u, 1u, fc1BwdWeightsParams));
                             }
                             else if (activeConfig.Name == "V5")
@@ -1002,14 +1060,14 @@ public partial class Program
                                 fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, 1u, 1u, 1u, 128u, 1u, 1u, fc1BwdParams));
                                 fc1BwdWTimes.Add(MeasureKernel(f_fc1_bwd_weights, 784u, 1u, 1u, 128u, 1u, 1u, fc1BwdWeightsParams));
                             }
-                            else if (activeConfig.Name == "V1" || activeConfig.Name == "V4")
+                            else if (activeConfig.UsesV1Initialization)
                             {
-                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)BatchSize, 1u, 1u, 256u, 1u, 1u, fc1BwdParams));
+                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)batchSize, 1u, 1u, 256u, 1u, 1u, fc1BwdParams));
                                 fc1BwdWTimes.Add(MeasureKernel(f_fc1_bwd_weights, 400u, 1u, 1u, 32u, 1u, 1u, fc1BwdWeightsParams));
                             }
                             else
                             {
-                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)BatchSize, 1u, 1u, 256u, 1u, 1u, fc1BwdParams));
+                                fc1BwdTimes.Add(MeasureKernel(f_fc1_bwd, (uint)batchSize, 1u, 1u, 256u, 1u, 1u, fc1BwdParams));
                                 fc1BwdWTimes.Add(MeasureKernel(f_fc1_bwd_weights, 8u, 8u, (uint)fc1Chunks, 128u, 1u, 1u, fc1BwdWeightsParams));
                             }
                         }
@@ -1100,20 +1158,21 @@ public partial class Program
 
                 for (var valStep = 0; valStep < testStepCount; valStep++)
                 {
-                    var batchOffset = valStep * BatchSize;
+                    var batchOffset = valStep * batchSize;
                     cuMemcpyHtoD(d_step, (IntPtr)(&valStep), (nuint)sizeof(int)).Ok();
 
                     if (activeConfig.Name == "V5")
                     {
-                        cuLaunchKernel(f_fc1, (uint)BatchSize, 1u, 1u,
-                            128u, 1u, 1u, 0u, stream, argsFc1V5, null).Ok();
-                        cuLaunchKernel(f_fc2, (uint)BatchSize, 1u, 1u,
-                            128u, 1u, 1u, 0u, stream, argsFc2V1, null).Ok();
+                        cuLaunchKernel(f_fc1, (uint)batchSize, 1u, 1u,
+                            activeConfig.UsesTileKernels ? 1u : 128u, 1u, 1u, 0u, stream, argsFc1V5, null).Ok();
+                        cuLaunchKernel(f_fc2, (uint)batchSize, 1u, 1u,
+                            activeConfig.UsesTileKernels ? 1u : 128u, 1u, 1u, 0u, stream, argsFc2V1, null).Ok();
                     }
                     else
                     {
-                        cuLaunchKernel(f_conv1, (uint)BatchSize, (uint)conv1FilterCount, 1u,
-                            conv1BlockX, conv1BlockY, 1u, 0u, stream, argsTestConv1, null).Ok();
+                        cuLaunchKernel(f_conv1, (uint)batchSize, (uint)conv1FilterCount, 1u,
+                            activeConfig.UsesTileKernels ? 1u : conv1BlockX, activeConfig.UsesTileKernels ? 1u : conv1BlockY,
+                            1u, 0u, stream, argsTestConv1, null).Ok();
 
                         if (activeConfig.UseCustomEvaluationPath)
                         {
@@ -1129,29 +1188,30 @@ public partial class Program
                             fixed (void** pArgs1 = argsFc1V1_v8)
                             fixed (void** pArgsLogits = argsFc2V1_v8)
                             {
-                                cuLaunchKernel(f_conv2, (uint)BatchSize, 1u, 1u,
-                                    256u, 1u, 1u, 0u, stream, pArgs2, null).Ok();
-                                cuLaunchKernel(f_fc1, (uint)BatchSize, 1u, 1u,
-                                    (uint)activeConfig.FC2Inputs, 1u, 1u, 0u, stream, pArgs1, null).Ok();
-                                cuLaunchKernel(f_fc2, (uint)BatchSize, 1u, 1u,
-                                    256u, 1u, 1u, 0u, stream, pArgsLogits, null).Ok();
+                                cuLaunchKernel(f_conv2, (uint)batchSize, 1u, 1u,
+                                    activeConfig.UsesTileKernels ? 1u : 256u, 1u, 1u, 0u, stream, pArgs2, null).Ok();
+                                cuLaunchKernel(f_fc1, (uint)batchSize, 1u, 1u,
+                                    activeConfig.UsesTileKernels ? 1u : (uint)activeConfig.FC2Inputs, 1u, 1u,
+                                    0u, stream, pArgs1, null).Ok();
+                                cuLaunchKernel(f_fc2, (uint)batchSize, 1u, 1u,
+                                    activeConfig.UsesTileKernels ? 1u : 256u, 1u, 1u, 0u, stream, pArgsLogits, null).Ok();
                             }
                         }
                         else
                         {
-                            cuLaunchKernel(f_conv2, (uint)BatchSize, 1u, 1u,
-                                256u, 1u, 1u, 0u, stream, argsConv2, null).Ok();
+                            cuLaunchKernel(f_conv2, (uint)batchSize, 1u, 1u,
+                                activeConfig.UsesTileKernels ? 1u : 256u, 1u, 1u, 0u, stream, argsConv2, null).Ok();
 
                             if (activeConfig.HasFC1)
                             {
-                                cuLaunchKernel(f_fc1, (uint)BatchSize, 1u, 1u,
-                                    256u, 1u, 1u, 0u, stream, argsFc1V1, null).Ok();
-                                cuLaunchKernel(f_fc2, (uint)BatchSize, 1u, 1u,
-                                    256u, 1u, 1u, 0u, stream, argsFc2V1, null).Ok();
+                                cuLaunchKernel(f_fc1, (uint)batchSize, 1u, 1u,
+                                    activeConfig.UsesTileKernels ? 1u : 256u, 1u, 1u, 0u, stream, argsFc1V1, null).Ok();
+                                cuLaunchKernel(f_fc2, (uint)batchSize, 1u, 1u,
+                                    activeConfig.UsesTileKernels ? 1u : 256u, 1u, 1u, 0u, stream, argsFc2V1, null).Ok();
                             }
                             else
                             {
-                                cuLaunchKernel(f_fc2, (uint)BatchSize, 1u, 1u,
+                                cuLaunchKernel(f_fc2, (uint)batchSize, 1u, 1u,
                                     256u, 1u, 1u, 0u, stream, argsFc2V2, null).Ok();
                             }
                         }
@@ -1172,7 +1232,7 @@ public partial class Program
                             d_fc2Out, (nuint)(h_fcOut.Length * sizeof(float))).Ok();
                     }
 
-                    var batchSampleCount = Math.Min(BatchSize, testImagesLoaded - batchOffset);
+                    var batchSampleCount = Math.Min(batchSize, testImagesLoaded - batchOffset);
                     for (var b = 0; b < batchSampleCount; b++)
                     {
                         var maxVal = -1e9f;
@@ -1269,7 +1329,7 @@ public partial class Program
         CUfunction function,
         uint gridX, uint gridY, uint gridZ,
         uint blockX, uint blockY, uint blockZ,
-        void*[] args)
+        void*[] args, bool usesTileKernels)
     {
         fixed (void** pArgs = args)
         {
@@ -1279,9 +1339,9 @@ public partial class Program
                 gridDimX = gridX,
                 gridDimY = gridY,
                 gridDimZ = gridZ,
-                blockDimX = blockX,
-                blockDimY = blockY,
-                blockDimZ = blockZ,
+                blockDimX = usesTileKernels ? 1u : blockX,
+                blockDimY = usesTileKernels ? 1u : blockY,
+                blockDimZ = usesTileKernels ? 1u : blockZ,
                 sharedMemBytes = 0,
                 kernelParams = (IntPtr)pArgs,
                 extra = IntPtr.Zero
@@ -1363,22 +1423,22 @@ public partial class Program
         {
             var fc1 = activeConfig.GetParam("fc1");
             InitializeParameters(d_fc1Weights, d_fc1Biases, fc1.OutFeatures, fc1.InFeatures, seed, isHalf);
-            if (activeConfig.Name == "V1" || activeConfig.Name == "V4")
+            if (activeConfig.UsesV1Initialization)
             {
                 var h_biases = new float[fc1.OutFeatures];
                 for (var i = 0; i < h_biases.Length; i++) h_biases[i] = 0.1f;
                 cuMemcpyHtoD(d_fc1Biases, (IntPtr)Unsafe.AsPointer(ref h_biases[0]), (nuint)(h_biases.Length * sizeof(float))).Ok();
             }
-            if (activeConfig.Name == "V1" || activeConfig.Name == "V4" || activeConfig.IsHalf)
+            if (activeConfig.UsesV1Initialization || activeConfig.IsHalf)
             {
-                var scale = (activeConfig.Name == "V1" || activeConfig.Name == "V4") ? 0.02f : ((activeConfig.Name == "V14") ? 0.15f : 0.05f);
+                var scale = (activeConfig.UsesV1Initialization) ? 0.02f : ((activeConfig.Name == "V14") ? 0.15f : 0.05f);
                 ScaleDownDeviceBuffer(d_fc1Weights, fc1.OutFeatures * fc1.InFeatures, scale, isHalf);
             }
         }
 
         var fc2 = activeConfig.GetParam("fc2");
         InitializeParameters(d_fc2Weights, d_fc2Biases, fc2.OutFeatures, fc2.InFeatures, seed, isHalf);
-        if (activeConfig.Name == "V1" || activeConfig.Name == "V4")
+        if (activeConfig.UsesV1Initialization)
         {
             ScaleDownDeviceBuffer(d_fc2Weights, fc2.OutFeatures * fc2.InFeatures, 0.05f, isHalf);
         }
@@ -1462,12 +1522,12 @@ public partial class Program
         sb.AppendLine($"* **Weight Standard Deviation Formula**: `Math.Sqrt(2.0 / inFeatures)` (He Normal initialization)");
         if (config.HasFC1)
         {
-            var scale = (config.Name == "V1" || config.Name == "V4") ? "0.02f" : ((config.Name == "V14") ? "0.15f" : "0.05f");
+            var scale = (config.UsesV1Initialization) ? "0.02f" : ((config.Name == "V14") ? "0.15f" : "0.05f");
             sb.AppendLine($"* **FC1 Dense Weights Scale Factor**: `{scale}` (Prevents early pre-activation explosion)");
         }
-        var fc2Scale = (config.Name == "V1" || config.Name == "V4") ? "0.05f" : "1.0f";
+        var fc2Scale = (config.UsesV1Initialization) ? "0.05f" : "1.0f";
         sb.AppendLine($"* **FC2 Dense Weights Scale Factor**: `{fc2Scale}` (Stabilizes output logit distribution)");
-        var biasInit = (config.Name == "V1" || config.Name == "V4") ? "0.1f positive constant (Prevents dead ReLUs in FP32)" : "0.0f flat";
+        var biasInit = (config.UsesV1Initialization) ? "0.1f positive constant (Prevents dead ReLUs in FP32)" : "0.0f flat";
         sb.AppendLine($"* **FC1 Bias Initialization**: `{biasInit}`");
         sb.AppendLine();
         sb.AppendLine("## 4. Optimizer & Schedules");
