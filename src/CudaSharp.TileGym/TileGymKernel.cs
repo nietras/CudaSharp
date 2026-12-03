@@ -30,10 +30,11 @@ sealed record TileGymVariant(TileGymKernelSpec Spec, TileCppGrid Grid, string La
 /// </summary>
 sealed class TileGymKernel
 {
-    TileGymKernel(string name, IReadOnlyList<TileGymVariant> variants)
+    TileGymKernel(string name, IReadOnlyList<TileGymVariant> variants, IReadOnlyList<string> candidateRejections)
     {
         Name = name;
         Variants = variants;
+        CandidateRejections = candidateRejections;
         var first = variants[0].Spec;
         Definition = new(first.Header, name, first.Signature);
     }
@@ -41,12 +42,13 @@ sealed class TileGymKernel
     public string Name { get; }
     public TileGymKernelDefinition Definition { get; }
     public IReadOnlyList<TileGymVariant> Variants { get; }
+    public IReadOnlyList<string> CandidateRejections { get; }
 
     public static TileGymKernel Fixed(string header, string name, string templateArguments, string signature,
         TileCppGrid grid, string? label = null)
     {
         var spec = new TileGymKernelSpec(header, name, templateArguments, signature);
-        return new(name, [new TileGymVariant(spec, grid, label ?? templateArguments)]);
+        return new(name, [new TileGymVariant(spec, grid, label ?? templateArguments)], []);
     }
 
     public static TileGymKernel Tuned<TProblem>(string header, string name, string signature,
@@ -55,27 +57,29 @@ sealed class TileGymKernel
     {
         ArgumentNullException.ThrowIfNull(candidates);
         var variants = new List<TileGymVariant>();
+        var rejections = new List<string>();
         foreach (var candidate in candidates)
         {
+            var label = candidate.ToString();
             try
             {
                 var templateArguments = problem.TemplateArguments(candidate);
                 var spec = new TileGymKernelSpec(header, name, templateArguments, signature);
                 var grid = problem.Grid(candidate);
-                var label = candidate.ToString();
                 var variant = new TileGymVariant(spec, grid, label);
                 variants.Add(variant);
             }
             catch (Exception ex) when (ex is ArgumentException or OverflowException)
             {
-                // The candidate is not valid for this problem shape.
+                // Exclude candidates invalid for this problem shape, but keep the reason for tuning reports.
+                rejections.Add($"{label}: {ex.Message}");
             }
         }
         if (variants.Count == 0)
         {
             throw new ArgumentException($"No candidate is valid for {name}.", nameof(candidates));
         }
-        return new(name, variants);
+        return new(name, variants, rejections.AsReadOnly());
     }
 }
 

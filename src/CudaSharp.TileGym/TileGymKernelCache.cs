@@ -20,7 +20,7 @@ sealed record TileGymCompiledKernel(TileGymKernelSpec Spec, CUfunction Function,
 
 /// <summary>
 /// Per-specialization and per-batch timings for one
-/// <see cref="TileGymKernelCache.Prepare(TileGymCompilationPlan, int)" /> call.
+/// <see cref="TileGymKernelCache.Prepare(TileGymCompilationPlan)" /> call.
 /// </summary>
 sealed record TileGymPrecompileSummary(IReadOnlyList<TileGymCompiledKernel> Results, long StartTimestamp,
     double CompileWallMilliseconds, double LoadWallMilliseconds, double CpuMilliseconds, long PeakWorkingSetBytes)
@@ -177,7 +177,7 @@ sealed record TileGymPrecompileSummary(IReadOnlyList<TileGymCompiledKernel> Resu
 
 /// <summary>
 /// Compiles and loads required specializations once per runtime.
-/// <see cref="Prepare(TileGymCompilationPlan, int)" /> batches kernels by header and loads a shared module
+/// <see cref="Prepare(TileGymCompilationPlan)" /> batches kernels by header and loads a shared module
 /// for each batch, so later launches and tuning only measure execution.
 /// </summary>
 /// <remarks>This runtime-owned cache is not thread-safe; preparation, lookups, and disposal must not overlap.</remarks>
@@ -220,13 +220,12 @@ sealed class TileGymKernelCache : IDisposable
     }
 
     /// <summary>Adapts flat specialization requests to the explicit compilation hierarchy.</summary>
-    public TileGymPrecompileSummary Prepare(IEnumerable<TileGymKernelSpec> specs, int loadParallelism)
+    public TileGymPrecompileSummary Prepare(IEnumerable<TileGymKernelSpec> specs)
     {
         ArgumentNullException.ThrowIfNull(specs);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(loadParallelism);
         var distinct = specs.Distinct().ToArray();
         var plan = TileGymCompilationPlan.FromSpecs(distinct);
-        var summary = Prepare(plan, loadParallelism);
+        var summary = Prepare(plan);
         var results = summary.Results.ToDictionary(static result => result.Spec);
         var ordered = distinct.Select(spec => results[spec]).ToArray();
         return summary with { Results = ordered };
@@ -237,11 +236,9 @@ sealed class TileGymKernelCache : IDisposable
     /// NVRTC compilation failures retry individually to retain per-specialization failure isolation.
     /// </summary>
     /// <param name="plan">Required kernels and specializations grouped by header.</param>
-    /// <param name="loadParallelism">Retained for compatibility; must be positive. Loading always uses one thread.</param>
-    public TileGymPrecompileSummary Prepare(TileGymCompilationPlan plan, int loadParallelism)
+    public TileGymPrecompileSummary Prepare(TileGymCompilationPlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(loadParallelism);
         ObjectDisposedException.ThrowIf(_disposed, this);
         var missing = plan.Where(spec => !_kernels.ContainsKey(spec));
         var missingCount = missing.Units.Sum(static unit => unit.Specializations.Count);

@@ -195,6 +195,9 @@ static class TileGymTuningChecks
         var kernel = TileGymKernel.Tuned("matmul.cuh", "check_kernel", "const float*, const float*, float*",
             problem, [rejected, slow, invalid, fast]);
         Require(kernel.Variants.Count == 3, "Candidates invalid for the problem are dropped when declared.");
+        Require(kernel.CandidateRejections.Count == 1 &&
+            kernel.CandidateRejections[0].Contains(":", StringComparison.Ordinal),
+            "Candidates invalid for the problem retain diagnostic reasons.");
         var rejectedSpec = kernel.Variants[0].Spec;
         var fastSpec = kernel.Variants[2].Spec;
         var fastFunction = new CUfunction(2);
@@ -204,6 +207,8 @@ static class TileGymTuningChecks
         var timer = new FakeTimer();
         var tuner = new TileGymTuner(timer, default, Resolve);
         var launches = 0;
+        var resets = 0;
+        timer.LaunchesPerMeasurement = 3;
         var validations = 0;
         void Launch(CUfunction function, TileCppGrid grid)
         {
@@ -211,12 +216,22 @@ static class TileGymTuningChecks
             launches++;
             timer.Fast = function == fastFunction;
         }
-        var selection = tuner.Select(kernel.Name, kernel.Variants, Launch, () => validations++);
+        var selection = tuner.Select(kernel.Name, kernel.Variants, Launch, () => validations++,
+            () => resets++, kernel.CandidateRejections);
         Require(selection.Variant.Spec == fastSpec, "Fastest candidate selected.");
-        Require(selection.Candidates == 3 && selection.Rejections.Count == 1, "Rejected candidates are tracked.");
-        Require(validations == 2 && timer.MeasureCount == 2 && launches == 4,
-            "Each loaded candidate is validated once and timed once.");
+        Require(selection.Candidates == 4 && selection.Rejections.Count == 2, "All rejected candidates are tracked.");
+        Require(validations == 2 && timer.MeasureCount == 2 && launches == 8 && resets == 2,
+            "Each candidate is reset for validation, not for repeated timing launches.");
         Require(selection.FirstLaunchMilliseconds >= 0 && selection.TuneMilliseconds >= 0, "Tuning times.");
+
+        var loneTimer = new FakeTimer();
+        var loneTuner = new TileGymTuner(loneTimer, default, Resolve);
+        var loneSelection = loneTuner.Select(kernel.Name, [kernel.Variants[0], kernel.Variants[2]], Launch,
+            candidateRejections: kernel.CandidateRejections);
+        Require(loneSelection.Variant.Spec == fastSpec && loneTimer.MeasureCount == 0,
+            "A sole valid candidate is selected without timing.");
+        Require(loneSelection.Candidates == 3 && loneSelection.Rejections.Count == 2,
+            "A sole valid candidate retains candidate-generation and load rejections.");
 
         var single = TileGymKernel.Fixed("matmul.cuh", "check_kernel", "fixed", "const float*", new TileCppGrid(1));
         var measured = timer.MeasureCount;
@@ -227,12 +242,12 @@ static class TileGymTuningChecks
         var report = new TileGymReport();
         report.Add("matmul", "128x128", 1024, new TileGymRun(kernel, selection, 1, .5));
         Require(report.Results[0].Status == "Passed (searched)" &&
-            report.Results[0].Diagnostic?.StartsWith("3 candidates, 1 rejected.", StringComparison.Ordinal) == true,
+            report.Results[0].Diagnostic?.StartsWith("4 candidates, 2 rejected.", StringComparison.Ordinal) == true,
             "Search report does not claim every candidate passed.");
         Require(report.Results[0].CompileMilliseconds == 1 && report.Results[0].LoadMilliseconds == 2 &&
             report.Results[0].FirstLaunchMilliseconds == selection.FirstLaunchMilliseconds &&
             report.Results[0].HostMilliseconds == .5 && report.Results[0].KernelMilliseconds == 1 &&
-            report.Results[0].Candidates == 3,
+            report.Results[0].Candidates == 4,
             "Phase timings and candidate count are included in reports.");
         report.Add("activation", "1024", 1024, new TileGymRun(single, only, 6, 5));
         Require(report.Results[1].Status == "Passed" && report.Results[1].Diagnostic is null &&
@@ -257,10 +272,14 @@ static class TileGymTuningChecks
     {
         public bool Fast { get; set; }
         public int MeasureCount { get; private set; }
+        public int LaunchesPerMeasurement { get; set; } = 1;
         public void Synchronize(CUstream stream) { }
         public float Measure(Action launch, CUstream stream, TileCppTimingOptions options)
         {
-            launch();
+            for (var i = 0; i < LaunchesPerMeasurement; i++)
+            {
+                launch();
+            }
             MeasureCount++;
             return Fast ? 1 : 2;
         }

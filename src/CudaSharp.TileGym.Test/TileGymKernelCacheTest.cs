@@ -61,7 +61,7 @@ public class TileGymKernelCacheTest
         using var cache = new TileGymKernelCache(compiler, default);
         using var progress = new StringWriter(CultureInfo.InvariantCulture);
         cache.ProgressOutput = progress;
-        var summary = cache.Prepare(plan, 1);
+        var summary = cache.Prepare(plan);
         var progressText = progress.ToString();
         Assert.Contains("Preparing 0 uncached specializations", progressText);
         Assert.DoesNotContain("Preparing NVRTC bundled headers", progressText);
@@ -73,10 +73,9 @@ public class TileGymKernelCacheTest
         var error = Assert.ThrowsExactly<InvalidOperationException>(() => cache.Get(missing));
         Assert.Contains("was not prepared", error.Message);
         Assert.Contains("Call Prepare", error.Message);
-        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => cache.Prepare(plan, 0));
-        Assert.ThrowsExactly<ArgumentNullException>(() => cache.Prepare((TileGymCompilationPlan)null!, 1));
+        Assert.ThrowsExactly<ArgumentNullException>(() => cache.Prepare((TileGymCompilationPlan)null!));
         cache.Dispose();
-        Assert.ThrowsExactly<ObjectDisposedException>(() => cache.Prepare(plan, 1));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => cache.Prepare(plan));
     }
 
     /// <summary>Counts batch and retry work once and writes consistent CSV and Markdown columns.</summary>
@@ -195,7 +194,7 @@ public class TileGymKernelCacheTest
             try
             {
                 cuCtxSetCurrent(default).Ok();
-                var summary = cache.Prepare(plan, 2);
+                var summary = cache.Prepare(plan);
                 cuCtxGetCurrent(out var currentContext).Ok();
                 Assert.AreEqual(default, currentContext);
                 Assert.AreEqual(0, summary.Failed);
@@ -222,7 +221,7 @@ public class TileGymKernelCacheTest
                 var firstTrace = writer.ToString();
                 var compileCalls = Regex.Matches(firstTrace, @"\.nvrtcCompileProgram\[program=0x");
                 Assert.HasCount(1, compileCalls);
-                var cached = cache.Prepare(plan, 2);
+                var cached = cache.Prepare(plan);
                 Assert.HasCount(0, cached.Batches!);
                 Assert.AreEqual(0, cached.CompileMilliseconds);
                 Assert.AreEqual(0, cached.LoadMilliseconds);
@@ -234,7 +233,7 @@ public class TileGymKernelCacheTest
 
                 var incremental = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0", "float, 256, 0"]);
                 var expandedPlan = TileGymCompilationPlan.Create([incremental]);
-                var expanded = cache.Prepare(expandedPlan, 1);
+                var expanded = cache.Prepare(expandedPlan);
                 Assert.HasCount(1, expanded.Batches!);
                 Assert.HasCount(1, expanded.Batches![0].Specializations);
                 Assert.AreSame(summary.Results[0], expanded.Results[0]);
@@ -270,7 +269,7 @@ public class TileGymKernelCacheTest
             using var cache = new TileGymKernelCache(compiler, context);
             var request = new TileGymKernelRequest(ForwardDefinition, ["float, 64, 0", "missing_type, 64, 0"]);
             var flat = request.Specializations.Reverse().ToArray();
-            var summary = cache.Prepare(flat, 1);
+            var summary = cache.Prepare(flat);
             Assert.AreEqual(1, summary.Failed);
             Assert.HasCount(3, summary.Batches!);
             Assert.HasCount(2, summary.Batches![0].Specializations);
@@ -304,7 +303,7 @@ public class TileGymKernelCacheTest
         TileGymCandidate[] candidates = [new([new("BlockSize", "64")]), new([new("BlockSize", "128")])];
         var kernel = TileGymKernel.Tuned(Header, Forward, ForwardSignature, problem, candidates);
         var benchmark = new TileGymBenchmark(kernel, static (_, _) => { });
-        var summary = runtime.Precompile([benchmark, benchmark], 1);
+        var summary = runtime.Precompile([benchmark, benchmark]);
         Assert.HasCount(1, summary.Results);
         Assert.AreEqual("float, 64, 0", summary.Results[0].Spec.TemplateArguments);
         Assert.HasCount(1, summary.Batches!);
@@ -323,7 +322,7 @@ public class TileGymKernelCacheTest
         var specs = benchmarks.SelectMany(static benchmark => benchmark.Kernels)
             .SelectMany(static kernel => kernel.Variants).Select(static variant => variant.Spec).Distinct().ToArray();
         var headers = specs.Select(static spec => spec.Header).Distinct(StringComparer.Ordinal).ToArray();
-        var summary = runtime.Precompile(benchmarks, 1);
+        var summary = runtime.Precompile(benchmarks);
         Assert.HasCount(specs.Length, summary.Results);
         Assert.HasCount(headers.Length, summary.Batches!);
         foreach (var result in summary.Results)

@@ -33,12 +33,15 @@ sealed class TileGymTuner
     }
 
     public TileGymSelection Select(string name, IReadOnlyList<TileGymVariant> variants, TileGymLaunch launch,
-        Action? validate = null, Action? reset = null)
+        Action? validate = null, Action? reset = null, IReadOnlyList<string>? candidateRejections = null)
     {
         ArgumentNullException.ThrowIfNull(variants);
         ArgumentNullException.ThrowIfNull(launch);
         var watch = Stopwatch.StartNew();
-        var rejections = new List<string>();
+        var rejections = candidateRejections is null
+            ? new List<string>()
+            : new List<string>(candidateRejections);
+        var candidateCount = variants.Count + (candidateRejections?.Count ?? 0);
         Exception? firstError = null;
         var valid = new List<(TileGymVariant Variant, TileGymCompiledKernel Compiled, double FirstLaunch)>();
         foreach (var variant in variants)
@@ -68,14 +71,18 @@ sealed class TileGymTuner
         {
             throw new InvalidOperationException($"No valid variant of {name} is available.", firstError);
         }
-        if (variants.Count == 1)
+        if (valid.Count == 1)
         {
             var only = valid[0];
-            return new(only.Variant, only.Compiled, only.FirstLaunch, 0, 1, rejections);
+            watch.Stop();
+            var tuneMilliseconds = candidateCount == 1 ? 0 : watch.Elapsed.TotalMilliseconds;
+            return new(only.Variant, only.Compiled, only.FirstLaunch, tuneMilliseconds,
+                candidateCount, rejections);
         }
 
         var best = valid[0];
         var bestMilliseconds = float.PositiveInfinity;
+        Exception? firstTimingError = null;
         foreach (var candidate in valid)
         {
             var function = candidate.Compiled.Function;
@@ -91,15 +98,16 @@ sealed class TileGymTuner
             }
             catch (Exception ex)
             {
+                firstTimingError ??= ex;
                 rejections.Add($"{candidate.Variant.Label}: {ex.Message}");
             }
         }
         if (float.IsPositiveInfinity(bestMilliseconds))
         {
-            throw new InvalidOperationException($"No variant of {name} completed timing.");
+            throw new InvalidOperationException($"No variant of {name} completed timing.", firstTimingError);
         }
         watch.Stop();
         return new(best.Variant, best.Compiled, best.FirstLaunch, watch.Elapsed.TotalMilliseconds,
-            variants.Count, rejections);
+            candidateCount, rejections);
     }
 }

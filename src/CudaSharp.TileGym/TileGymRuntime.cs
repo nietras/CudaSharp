@@ -67,7 +67,7 @@ sealed class TileGymRuntime : IDisposable
     }
 
     /// <summary>Compiles required specializations in header batches, then loads them before any launch.</summary>
-    public TileGymPrecompileSummary Precompile(IEnumerable<TileGymBenchmark> benchmarks, int loadParallelism)
+    public TileGymPrecompileSummary Precompile(IEnumerable<TileGymBenchmark> benchmarks)
     {
         ArgumentNullException.ThrowIfNull(benchmarks);
         var requests = benchmarks.SelectMany(static benchmark => benchmark.Kernels).Select(kernel =>
@@ -77,7 +77,7 @@ sealed class TileGymRuntime : IDisposable
             return new TileGymKernelRequest(kernel.Definition, arguments);
         });
         var plan = TileGymCompilationPlan.Create(requests);
-        return Kernels.Prepare(plan, loadParallelism);
+        return Kernels.Prepare(plan);
     }
 
     /// <summary>Launches a fixed (single variant) kernel, for example to produce inputs for another kernel.</summary>
@@ -119,7 +119,8 @@ sealed class TileGymRuntime : IDisposable
             return RunOnce(kernel, variants[0], launch, validate, reset);
         }
 
-        var selection = _tuner.Select(kernel.Name, variants, launch, validate, reset);
+        var candidateRejections = EnableAutotuning ? kernel.CandidateRejections : [];
+        var selection = _tuner.Select(kernel.Name, variants, launch, validate, reset, candidateRejections);
         var function = selection.Compiled.Function;
         var grid = selection.Variant.Grid;
         void LaunchSelected() => launch(function, grid);
