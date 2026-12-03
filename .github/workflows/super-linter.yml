@@ -42,10 +42,11 @@ jobs:
           VALIDATE_DOTNET_SLN_FORMAT_ANALYZERS: false
           VALIDATE_DOTNET_SLN_FORMAT_STYLE: false
           VALIDATE_DOTNET_SLN_FORMAT_WHITESPACE: false
+          MARKDOWN_CONFIG_FILE: .markdown-lint.yml
           # prettier defaults are very different than current markdown
           VALIDATE_MARKDOWN_PRETTIER: false
           VALIDATE_GIT_COMMITLINT: false
           VALIDATE_JSCPD: false
-          FILTER_REGEX_EXCLUDE: '(^|/)(benchmarks|src-tilecpp)/'
+          FILTER_REGEX_EXCLUDE: "(^|/)(benchmarks|src-tilecpp)/"
           # To report GitHub Actions status checks
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
