@@ -7,7 +7,6 @@ using System.Text.RegularExpressions;
 using CudaSharp.Tester;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using static CudaSharp.nvcuda;
-using static CudaSharp.nvrtc;
 
 namespace CudaSharp.TileGym.Test;
 
@@ -297,7 +296,8 @@ public class TileGymKernelCacheTest
     [TestMethod]
     public void TileGymKernelCacheTest_CUDA13_3RuntimeRespectsNoAutotune()
     {
-        RequireNvrtc();
+        TileGymTestPrerequisites.RequireNvrtc();
+        TileGymTestPrerequisites.RequireDevice();
         using var runtime = new TileGymRuntime(0) { EnableAutotuning = false };
         var problem = new ReluProblem();
         TileGymCandidate[] candidates = [new([new("BlockSize", "64")]), new([new("BlockSize", "128")])];
@@ -315,7 +315,8 @@ public class TileGymKernelCacheTest
     [TestMethod]
     public void TileGymKernelCacheTest_CUDA13_3PreparesEntireCatalogByHeader()
     {
-        RequireNvrtc();
+        TileGymTestPrerequisites.RequireNvrtc();
+        TileGymTestPrerequisites.RequireDevice();
         using var runtime = new TileGymRuntime(0);
         var options = new TileGymOptions();
         var benchmarks = TileGymCatalog.Scenarios.SelectMany(scenario => scenario.Create(runtime, options)).ToArray();
@@ -337,19 +338,10 @@ public class TileGymKernelCacheTest
         }
     }
 
-    static void RequireNvrtc()
-    {
-        nvrtcVersion(out var major, out var minor).Ok();
-        if (major < 13 || major == 13 && minor < 3)
-        {
-            Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
-        }
-    }
-
     static void WithContext(Action<TileCppCompiler, CUcontext> action)
     {
-        RequireNvrtc();
-        CuInit.EnsureInit();
+        TileGymTestPrerequisites.RequireNvrtc();
+        TileGymTestPrerequisites.RequireDevice();
         cuDeviceGet(out var device, 0).Ok();
         cuCtxGetCurrent(out var previousContext).Ok();
         cuDevicePrimaryCtxRetain(out var context, device).Ok();

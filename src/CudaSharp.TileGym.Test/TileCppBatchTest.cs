@@ -123,7 +123,7 @@ public class TileCppBatchTest
         try
         {
             RequireNvrtc();
-            CuInit.EnsureInit();
+            TileGymTestPrerequisites.RequireDevice();
             cuDeviceGet(out var device, 0).Ok();
             cuCtxGetCurrent(out var previousContext).Ok();
             cuDevicePrimaryCtxRetain(out var context, device).Ok();
@@ -196,7 +196,7 @@ public class TileCppBatchTest
         try
         {
             RequireNvrtc();
-            CuInit.EnsureInit();
+            TileGymTestPrerequisites.RequireDevice();
             cuDeviceGet(out var device, 0).Ok();
             cuCtxGetCurrent(out var previousContext).Ok();
             cuDevicePrimaryCtxRetain(out var context, device).Ok();
@@ -229,14 +229,7 @@ public class TileCppBatchTest
         }
     }
 
-    static void RequireNvrtc()
-    {
-        nvrtcVersion(out var major, out var minor).Ok();
-        if (major < 13 || major == 13 && minor < 3)
-        {
-            Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
-        }
-    }
+    static void RequireNvrtc() => TileGymTestPrerequisites.RequireNvrtc();
 
     static TileCppCompilationBatch CompileRelu(TileCppCompiler compiler)
     {

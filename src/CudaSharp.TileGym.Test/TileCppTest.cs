@@ -47,11 +47,7 @@ public class TileCppTest
     [DoNotParallelize]
     public void TileCppTest_CUDA13_3TracesCompilationStages()
     {
-        nvrtcVersion(out var major, out var minor).Ok();
-        if (major < 13 || major == 13 && minor < 3)
-        {
-            Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
-        }
+        TileGymTestPrerequisites.RequireNvrtc();
         var architectures = nvrtcGetSupportedArchs();
         var compiler = new TileCppCompiler(architectures[^1]);
         compiler.PrepareBundledHeaders();
@@ -165,8 +161,7 @@ public class TileCppTest
     {
         try
         {
-            nvrtcVersion(out var major, out var minor).Ok();
-            if (major < 13 || major == 13 && minor < 3) Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
+            TileGymTestPrerequisites.RequireNvrtc();
             var root = Path.Combine(AppContext.BaseDirectory, "src-tilecpp", "tilegym");
             var cases = new[]
             {
@@ -302,9 +297,7 @@ public class TileCppTest
     {
         try
         {
-            nvrtcVersion(out var major, out var minor).Ok();
-            if (major < 13 || major == 13 && minor < 3)
-                Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
+            TileGymTestPrerequisites.RequireNvrtc();
 
             var headerPath = Path.Combine(AppContext.BaseDirectory,
                 "src-tilecpp", "tilegym", "activation", "relu.cuh");
@@ -340,9 +333,7 @@ public class TileCppTest
     [TestMethod]
     public void TileCppTest_CUDA13_3CompilesSoftmaxWithInfinity()
     {
-        nvrtcVersion(out var major, out var minor).Ok();
-        if (major < 13 || major == 13 && minor < 3)
-            Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
+        TileGymTestPrerequisites.RequireNvrtc();
 
         var path = Path.Combine(AppContext.BaseDirectory, "src-tilecpp", "tilegym", "softmax.cuh");
         var headerSource = File.ReadAllText(path);
@@ -365,11 +356,8 @@ public class TileCppTest
     [TestMethod]
     public unsafe void TileCppTest_CUDA13_3LaunchesTileGymReluWithoutUsedAttribute()
     {
-        nvrtcVersion(out var major, out var minor).Ok();
-        if (major < 13 || major == 13 && minor < 3)
-            Assert.Inconclusive($"CUDA Tile C++ requires NVRTC 13.3 or later; found {major}.{minor}.");
-
-        CuInit.EnsureInit();
+        TileGymTestPrerequisites.RequireNvrtc();
+        TileGymTestPrerequisites.RequireDevice();
         cuDeviceGet(out var device, 0).Ok();
         cuCtxGetCurrent(out var previousContext).Ok();
         cuDevicePrimaryCtxRetain(out var context, device).Ok();
