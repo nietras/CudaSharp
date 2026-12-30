@@ -17,17 +17,19 @@ static class DatasetKinds
 
 sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFormat Format,
     ImageFitOptions Fit, int BatchSize, Optimizer Optimizer, int Seed, bool Fuse,
-    int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save)
+    int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save, bool OneCycle)
 {
     internal const string Help = """
         --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
                 [--network compact|fast-mnist|fashion|airbench|resnet|mobile]
                 [--bit1] [--epochs N] [--batch-size N] [--lr RATE] [--seed N] [--deterministic] [--augment]
-                [--optimizer adamw|sgd|nesterov] [--momentum RATE] [--weight-decay RATE]
+                [--optimizer adamw|sgd|nesterov] [--momentum RATE | --one-cycle] [--weight-decay RATE]
                 [--validation-size N] [--best] [--patience N]
                 [--data-dir PATH] [--image-size N] [--save MODEL.onnx] [--unfused]
         Default: one shuffled compact MNIST epoch, 8-bit grayscale, batch 160, peak AdamW rate 0.012.
         --lr overrides the model's peak rate. SGD defaults to zero momentum, Nesterov to 0.9.
+        --one-cycle uses a 30% cosine rise then cosine decay, with inverse momentum (AdamW beta1
+        or SGD/Nesterov momentum) from 0.95 to 0.85 and back. Otherwise uses warmup and cosine decay.
         Weight decay defaults to zero (decoupled for AdamW, L2 penalty for SGD and Nesterov).
         Defaults: compact (MNIST), fashion, airbench (CIFAR-10), resnet (CIFAR-100/Tiny), mobile (ImageNet).
         --bit1 thresholds pixels at 128. --fashion selects Fashion-MNIST and implies --train.
@@ -67,6 +69,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         var binary = false;
         var best = false;
         var augment = false;
+        var oneCycle = false;
         for (var i = 0; i < args.Length; ++i)
         {
             switch (args[i])
@@ -76,6 +79,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 case "--unfused": fuse = false; break;
                 case "--bit1": binary = true; break;
                 case "--augment": augment = true; break;
+                case "--one-cycle": oneCycle = true; break;
                 case "--best": best = true; break;
                 case "--fashion": dataset = DatasetKind.Fashion; break;
                 case "--dataset": dataset = ParseDataset(Value()); break;
@@ -100,12 +104,16 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             float Number() => float.Parse(Value(), CultureInfo.InvariantCulture);
         }
         var model = TrainingPreset.Resolve(dataset, network);
+        if (oneCycle && momentum != null)
+        {
+            throw new ArgumentException("--one-cycle schedules momentum and cannot be combined with --momentum.");
+        }
         Optimizer optimizer = optimizerName switch
         {
             "adamw" when momentum == null => new AdamW(),
             "adamw" => throw new ArgumentException("--momentum requires SGD or Nesterov."),
-            "sgd" => new Sgd(momentum ?? 0),
-            "nesterov" => new Sgd(momentum ?? 0.9f, nesterov: true),
+            "sgd" => new Sgd(oneCycle ? 0.95f : momentum ?? 0),
+            "nesterov" => new Sgd(oneCycle ? 0.95f : momentum ?? 0.9f, nesterov: true),
             _ => throw new ArgumentException($"Unknown optimizer: {optimizerName}")
         };
         var batchSize = batch ?? model.BatchSize;
@@ -143,7 +151,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             _ => ImageFormat.Planar8
         };
         return new(dataset, model, format, fit, batchSize, optimizer, seed, fuse,
-            validation, best, size ?? 224, directory, save);
+            validation, best, size ?? 224, directory, save, oneCycle);
     }
 
     static DatasetKind ParseDataset(string name) => name.ToLowerInvariant() switch

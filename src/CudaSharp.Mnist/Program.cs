@@ -24,6 +24,7 @@ public partial class Program
     {
         if (args.Contains("--train") || args.Contains("--fashion") || args.Contains("--dataset") ||
             args.Contains("--network") || args.Contains("--best") || args.Contains("--patience") ||
+            args.Contains("--one-cycle") ||
             args.Contains("--optimizer") || args.Contains("--deterministic") || args.Contains("--augment") ||
             args.Contains("--weight-decay") || args.Contains("--momentum") || args.Contains("--seed") || args.Contains("--help"))
         {

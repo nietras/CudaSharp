@@ -15,6 +15,21 @@ sealed class VisionPlan
     {
         public bool Fused => Layer != Output;
         public int InputTile => Layer.Op == Operation.Conv && Layer.Source!.Channels / Layer.Groups % 4 == 0 ? 4 : 1;
+
+        public int OutputTile
+        {
+            get
+            {
+                // Tiny pointwise layers need more independent threads than a filter tile leaves.
+                if (Layer.Op != Operation.Conv || (Layer.KernelWidth == 1 && Output.Height * Output.Width < 16))
+                {
+                    return 1;
+                }
+                var channels = Layer.Channels / Layer.Groups;
+                return (channels % 4) switch { 0 => 4, 2 => 2, _ => 1 };
+            }
+        }
+
         public int WeightBlocks => Layer.WeightCount / InputTile + (Layer.ParameterCount - Layer.WeightCount);
     }
 
@@ -48,10 +63,16 @@ sealed class VisionPlan
         for (var i = 0; i < Layers.Length; ++i)
         {
             var layer = Layers[i];
-            if (fuse && layer is { Op: Operation.Conv, Stride: 1 } && uses[layer] == 1 && i + 1 < Layers.Length)
+            var canFuse = fuse && uses[layer] == 1 && i + 1 < Layers.Length && Layers[i + 1].Source == layer;
+            if (canFuse && layer.Op == Operation.BatchNorm &&
+                Layers[i + 1].Op is Operation.ReLU or Operation.Swish or Operation.Sigmoid)
+            {
+                ++i;
+            }
+            else if (canFuse && layer is { Op: Operation.Conv, Stride: 1 })
             {
                 var source = i;
-                if (Layers[i + 1].Op == Operation.ReLU && Layers[i + 1].Source == layer && uses[Layers[i + 1]] == 1)
+                if (Layers[i + 1].Op == Operation.ReLU && uses[Layers[i + 1]] == 1)
                 {
                     source++;
                 }
@@ -139,9 +160,10 @@ sealed class VisionPlan
             {
                 Operation.Conv => $"Conv<{x.Channels},{x.Height},{x.Width},{y.Channels},{y.Height},{y.Width}," +
                     $"{l.KernelWidth},{l.Stride},{l.Padding},{l.Groups},{bias},{(step.Fused ? 2 : 1)}," +
-                    $"{(step.Fused && y.Source == l ? 0 : 1)},{add},{step.InputTile}>",
+                    $"{(step.Fused && y.Source == l ? 0 : 1)},{add},{step.InputTile},{step.OutputTile}>",
                 Operation.Dense => $"Dense<{x.Elements},{y.Elements},{bias},{add}>",
-                Operation.BatchNorm => $"Norm<{x.Channels},{x.Height * x.Width},{add}>",
+                Operation.BatchNorm => $"Norm<{x.Channels},{x.Height * x.Width},{add}," +
+                    $"{(step.Fused ? y.Op.ToString() : "Identity")}>",
                 Operation.MaxPool or Operation.AveragePool =>
                     $"Pool<{x.Height},{x.Width},{l.KernelHeight},{l.KernelWidth},{(l.Op == Operation.MaxPool ? 1 : 0)},{add}>",
                 _ => $"Point<{l.Op},{add},{addSkip}>"
@@ -166,8 +188,8 @@ sealed class VisionPlan
         Kernel("update", Optimizer switch
         {
             AdamW adam => FormattableString.Invariant(
-                $"adamW(a, {1 - adam.Beta1:E9}f, {1 - adam.Beta2:E9}f, {adam.Epsilon:E9}f)"),
-            Sgd sgd => FormattableString.Invariant($"sgd<{(sgd.Nesterov ? 1 : 0)}>(a, {sgd.Momentum:E9}f)"),
+                $"adamW(a, {1 - adam.Beta2:E9}f, {adam.Epsilon:E9}f)"),
+            Sgd sgd => $"sgd<{sgd.StateBuffers},{(sgd.Nesterov ? 1 : 0)}>(a)",
             _ => throw new NotSupportedException(Optimizer.GetType().Name)
         });
         return code.ToString();

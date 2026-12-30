@@ -50,23 +50,52 @@ public sealed class ImageTraining
         return LearningRates.WarmupCosine(peakRate, steps, _trainer.Updates);
     }
 
+    /// <summary>Creates a one-cycle schedule starting at the current optimizer update, including
+    /// partial batches. Plain SGD without velocity cycles only the learning rate.</summary>
+    /// <remarks>For custom cycle bounds use <see cref="TrainingSchedules.OneCycle"/>.
+    /// See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.</remarks>
+    public Func<int, TrainingParameters> OneCycle(int epochs, float peakRate, float weightDecay = 0,
+        bool cycleMomentum = true)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(epochs);
+        var steps = checked(epochs * UpdatesPerEpoch);
+        return TrainingSchedules.OneCycle(peakRate, steps, _trainer.Updates,
+            cycleMomentum: cycleMomentum && _trainer.Optimizer is not Sgd { Momentum: 0 }, weightDecay: weightDecay);
+    }
+
     /// <summary>Shuffles and trains every sample once. The schedule receives the absolute optimizer update.</summary>
     public VisionMetrics TrainEpoch(Func<int, float> learningRate, float weightDecay = 0,
-        CancellationToken cancellationToken = default) =>
-        TrainEpoch(learningRate, weightDecay, augmentation: default, cancellationToken);
-
-    VisionMetrics TrainEpoch(Func<int, float> learningRate, float weightDecay,
-        ImageAugmentation augmentation, CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(learningRate);
+        TrainingParameters.CheckDecay(weightDecay);
+        return TrainEpoch((update, _) => new(learningRate(update), weightDecay), default, cancellationToken);
+    }
+
+    /// <summary>Shuffles and trains every sample once using an absolute optimizer schedule.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.</remarks>
+    public VisionMetrics TrainEpoch(Func<int, TrainingParameters> schedule, ImageAugmentation augmentation = default,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(schedule);
+        return TrainEpoch((update, _) => schedule(update), augmentation, cancellationToken);
+    }
+
+    VisionMetrics TrainEpoch(Func<int, int, TrainingParameters> schedule,
+        ImageAugmentation augmentation, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
+        if (augmentation.Padding >= Math.Min(_dataset.Width, _dataset.Height))
+        {
+            throw new ArgumentException("Reflection padding must be smaller than each image dimension.", nameof(augmentation));
+        }
         var start = Stopwatch.GetTimestamp();
         var seed = unchecked((_dataSeed ?? _trainer.Seed) + _trainer.Updates * (int)0x9E3779B9);
         _dataset.Shuffle(_order, new Random(seed));
         var readerSeed = seed ^ 0x5A17D3E9;
         var readerRandom = new Random(readerSeed);
         var sample = augmentation.CreateSampler(readerSeed);
-        var metrics = _trainer.RunDataset(_dataset, _order, readerRandom, learningRate, weightDecay, cancellationToken, sample);
+        var metrics = _trainer.RunDataset(_dataset, _order, readerRandom, schedule, cancellationToken, sample);
         LastEpochDuration = Stopwatch.GetElapsedTime(start);
         LastValidationDuration = TimeSpan.Zero;
         return metrics;
@@ -90,11 +119,14 @@ public sealed class ImageTraining
     {
         ArgumentNullException.ThrowIfNull(options);
         cancellationToken.ThrowIfCancellationRequested();
-        if (options.Augmentation.Padding >= Math.Min(_dataset.Width, _dataset.Height))
+        var schedule = options.Schedule;
+        if (schedule == null)
         {
-            throw new ArgumentException("Reflection padding must be smaller than each image dimension.", nameof(options));
+            var rate = options.LearningRate ?? WarmupCosine(options.Epochs, options.PeakRate!.Value);
+            schedule = update => new(rate(update), options.WeightDecay);
         }
-        var rate = options.LearningRate ?? WarmupCosine(options.Epochs, options.PeakRate!.Value);
+        var settings = new ImageEpochSettings(schedule, options.Augmentation);
+        VisionEpoch? previous = null;
         Func<VisionMetrics>? validate = null;
         if (validation != null)
         {
@@ -103,7 +135,7 @@ public sealed class ImageTraining
             validate = () =>
             {
                 var start = Stopwatch.GetTimestamp();
-                var metrics = _trainer.RunDataset(validation, order, null, null, 0, cancellationToken);
+                var metrics = _trainer.RunDataset(validation, order, null, null, cancellationToken);
                 LastValidationDuration = Stopwatch.GetElapsedTime(start);
                 return metrics;
             };
@@ -112,8 +144,35 @@ public sealed class ImageTraining
         {
             throw new ArgumentException("Early stopping requires a validation split.", nameof(validation));
         }
-        return _trainer.FitCore(options.Epochs,
-            _ => TrainEpoch(rate, options.WeightDecay, options.Augmentation, cancellationToken),
-            validate, progress, cancellationToken, options.Patience);
+        return _trainer.FitCore(options.Epochs, Train, validate, Report, cancellationToken, options.Patience);
+
+        VisionMetrics Train(int epoch)
+        {
+            var first = _trainer.Updates;
+            if (options.TuneEpoch != null)
+            {
+                var context = new EpochContext(epoch, options.Epochs, first, UpdatesPerEpoch, previous);
+                settings = options.TuneEpoch(context, settings);
+                ArgumentNullException.ThrowIfNull(settings.Schedule);
+            }
+            return TrainEpoch(Parameters, settings.Augmentation, cancellationToken);
+
+            TrainingParameters Parameters(int update, int samples)
+            {
+                var parameters = settings.Schedule(update);
+                if (options.TuneBatch == null)
+                {
+                    return parameters;
+                }
+                var batch = new BatchContext(epoch, update - first + 1, UpdatesPerEpoch, samples, update);
+                return options.TuneBatch(batch, parameters);
+            }
+        }
+
+        void Report(VisionEpoch epoch)
+        {
+            previous = epoch;
+            progress?.Invoke(epoch);
+        }
     }
 }

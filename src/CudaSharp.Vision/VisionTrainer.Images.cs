@@ -132,19 +132,29 @@ public sealed partial class VisionTrainer
         Func<int, float> learningRate, float weightDecay = 0, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(learningRate);
-        return StreamImages(batches, format, learningRate, weightDecay, cancellationToken);
+        TrainingParameters.CheckDecay(weightDecay);
+        return StreamImages(batches, format, (update, _) => new(learningRate(update), weightDecay), cancellationToken);
+    }
+
+    /// <summary>Streams a training epoch using an absolute optimizer schedule.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.</remarks>
+    public VisionMetrics TrainImages(IEnumerable<ImageBatch> batches, ImageFormat format,
+        Func<int, TrainingParameters> schedule, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(schedule);
+        return StreamImages(batches, format, (update, _) => schedule(update), cancellationToken);
     }
 
     /// <summary>Evaluates a stream of encoded images without updating the model.</summary>
     public VisionMetrics EvaluateImages(IEnumerable<ImageBatch> batches, ImageFormat format,
-        CancellationToken cancellationToken = default) => StreamImages(batches, format, null, 0, cancellationToken);
+        CancellationToken cancellationToken = default) => StreamImages(batches, format, null, cancellationToken);
 
     /// <summary>Scores every sample once in dataset order, without augmentation or optimizer updates.</summary>
     public VisionMetrics EvaluateImages(ImageDataset dataset, CancellationToken cancellationToken = default)
     {
         CheckDataset(dataset);
         var order = Enumerable.Range(0, dataset.Count).ToArray();
-        return RunDataset(dataset, order, null, null, 0, cancellationToken);
+        return RunDataset(dataset, order, null, null, cancellationToken);
     }
 
     internal void CheckDataset(ImageDataset dataset)
@@ -159,12 +169,13 @@ public sealed partial class VisionTrainer
     }
 
     internal VisionMetrics RunDataset(ImageDataset dataset, int[] order, Random? random,
-        Func<int, float>? rate, float decay, CancellationToken cancellationToken, Action<Span<Transform>>? sample = null)
+        Func<int, int, TrainingParameters>? schedule, CancellationToken cancellationToken,
+        Action<Span<Transform>>? sample = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var start = 0;
         using var stream = dataset.OpenStream(order);
-        return RunImages(dataset.Format, NextCount, Read, rate, decay, cancellationToken, sample);
+        return RunImages(dataset.Format, NextCount, Read, schedule, cancellationToken, sample);
 
         int NextCount() => Math.Min(_capacity, order.Length - start);
 
@@ -213,12 +224,12 @@ public sealed partial class VisionTrainer
     }
 
     VisionMetrics StreamImages(IEnumerable<ImageBatch> batches, ImageFormat format,
-        Func<int, float>? rate, float decay, CancellationToken cancellationToken)
+        Func<int, int, TrainingParameters>? schedule, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(batches);
         CheckFormat(format);
         using var enumerator = batches.GetEnumerator();
-        return RunImages(format, NextCount, Read, rate, decay, cancellationToken);
+        return RunImages(format, NextCount, Read, schedule, cancellationToken);
 
         int NextCount()
         {
@@ -248,14 +259,10 @@ public sealed partial class VisionTrainer
 
     // Both indexed readers and caller-owned streams use the same upload, graph and result pipeline.
     VisionMetrics RunImages(ImageFormat format, Func<int> nextCount, Action<Span<byte>, Span<int>> read,
-        Func<int, float>? rate, float decay, CancellationToken cancellationToken,
+        Func<int, int, TrainingParameters>? schedule, CancellationToken cancellationToken,
         Action<Span<Transform>>? sample = null)
     {
-        if (decay < 0 || !float.IsFinite(decay))
-        {
-            throw new ArgumentOutOfRangeException(nameof(decay));
-        }
-        var mode = rate == null ? Mode.Evaluate : Mode.Train;
+        var mode = schedule == null ? Mode.Evaluate : Mode.Train;
         var imageBytes = ImageDataset.EncodedSize(format, InputSize);
         var transformBytes = sample == null ? 0 : Unsafe.SizeOf<Transform>();
         var samples = 0;
@@ -275,12 +282,14 @@ public sealed partial class VisionTrainer
                 }
                 var slot = _slots[index];
                 Finish(slot);
-                var lr = rate?.Invoke(Updates) ?? 0;
-                if (rate != null && !(lr > 0 && float.IsFinite(lr)))
+                Control control = default;
+                double? product = null;
+                if (schedule != null)
                 {
-                    throw new ArgumentOutOfRangeException(nameof(rate));
+                    var parameters = schedule(Updates, n);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    control = Schedule(parameters, out product);
                 }
-                var control = Schedule(checked(Updates + 1), lr, decay);
                 var headerBytes = (ControlSize + n) * sizeof(float);
                 var bytes = headerBytes + n * (transformBytes + imageBytes);
                 var buffer = HostBytes(slot.Host, bytes);
@@ -306,8 +315,9 @@ public sealed partial class VisionTrainer
                 cuGraphLaunch(graph, _stream).Ok();
                 cuEventRecord(slot.Done, _stream).Ok();
                 slot.Pending = n;
-                if (rate != null)
+                if (schedule != null)
                 {
+                    _beta1Product = product;
                     Updates++;
                 }
                 index ^= 1;

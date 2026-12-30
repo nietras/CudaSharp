@@ -50,6 +50,17 @@ public sealed class TrainingOptionsTests
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--weight-decay", "-1"]));
     }
 
+    /// <summary>One Cycle needs velocity for SGD and must not silently ignore a fixed momentum.</summary>
+    [TestMethod]
+    public void OneCycleSelectsMomentumAndRejectsConflictingOverrides()
+    {
+        var options = TrainingOptions.Parse(["--one-cycle", "--optimizer", "sgd"]);
+        Assert.IsTrue(options.OneCycle);
+        Assert.IsTrue(options.Optimizer is Sgd { Momentum: > 0, Nesterov: false });
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            TrainingOptions.Parse(["--optimizer", "sgd", "--momentum", "0.7", "--one-cycle"]));
+    }
+
     /// <summary>Early stopping cannot implicitly use a test split for selection.</summary>
     [TestMethod]
     public void PatienceRequiresValidationAndEnablesSelection()

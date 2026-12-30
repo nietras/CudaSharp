@@ -30,6 +30,12 @@ public partial class Program
         Console.WriteLine($"{data.Name} {options.Model.Name} {train.Format}, {trainer.ParameterCount:N0} parameters, " +
             $"batch {options.BatchSize}, fusion {options.Fuse}, {options.Optimizer}, " +
             $"peak LR {fit.PeakRate}, decay {fit.WeightDecay}, seed {trainer.Seed}");
+        if (options.OneCycle)
+        {
+            var cycle = training.OneCycle(fit.Epochs, fit.PeakRate!.Value, fit.WeightDecay);
+            fit = new ImageFitOptions(fit.Epochs, cycle) { Augmentation = fit.Augmentation, Patience = fit.Patience };
+            Console.WriteLine("One Cycle: 30% cosine rise, inverse momentum 0.95 -> 0.85 -> 0.95");
+        }
         if (fit.Augmentation != default)
         {
             Console.WriteLine($"GPU augmentation: reflection padding {fit.Augmentation.Padding}, flip {fit.Augmentation.HorizontalFlip}");

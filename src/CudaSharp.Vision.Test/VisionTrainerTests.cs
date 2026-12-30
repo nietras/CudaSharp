@@ -91,6 +91,29 @@ public class VisionTrainerTests
         }
     }
 
+    /// <summary>Checks pooling decisions and filter offsets where a tile ends at a group boundary.</summary>
+    [TestMethod]
+    public void TiledGroupedPoolingMatchesSeparateForwardAndBackward()
+    {
+        RequireDevice();
+        var model = VisionLayer.Input(6, 11, 9).Conv2D(12, padding: 1, groups: 2)
+            .ReLU().MaxPool2D().GlobalAveragePool2D();
+        using var fused = new VisionTrainer(model, 3, new Sgd(), VisionLoss.MeanSquaredError);
+        using var separate = new VisionTrainer(model, 3, new Sgd(), VisionLoss.MeanSquaredError, fuse: false);
+        var images = Images(3 * fused.InputSize);
+        var batch = new VisionBatch(images, Images(3 * fused.OutputSize));
+        Assert.AreEqual(separate.Train(batch, 0.05f), fused.Train(batch, 0.05f));
+        var expected = new float[batch.Targets.Length];
+        var actual = new float[expected.Length];
+        separate.Predict(images, expected);
+        fused.Predict(images, actual);
+        for (var i = 0; i < expected.Length; ++i)
+        {
+            Assert.AreEqual(expected[i], actual[i], 1e-6f);
+        }
+        CheckOnnx(fused, images, 3, 6, 11, 9);
+    }
+
     /// <summary>Checks padded max pooling with signed activations at capacity and on the final partial batch.</summary>
     [TestMethod]
     public void ColorBlocksMatchUnfused()
@@ -138,6 +161,47 @@ public class VisionTrainerTests
         Assert.ThrowsExactly<ArgumentException>(() => pool.Plus(input));
         Assert.ThrowsExactly<ArgumentException>(() => input.Conv2D(4, groups: 2));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => input.Conv2D(1, 14));
+    }
+
+    /// <summary>Fusing an activation must not replace a normalization output used by a skip edge.</summary>
+    [TestMethod]
+    public void NormalizationFusionPreservesSharedOutputs()
+    {
+        var norm = VisionLayer.Input(3, 7, 5).BatchNorm();
+        var output = norm.ReLU().Plus(norm).GlobalAveragePool2D();
+        var plan = new VisionPlan(output, true, VisionLoss.CrossEntropy);
+        Assert.IsFalse(plan.Steps.Any(s => s.Fused));
+    }
+
+    /// <summary>Checks grouped filter tiles, residual gradients, running statistics and exact tails
+    /// against separate activation kernels. Avoid pooling and classification to keep reduction order identical.</summary>
+    [TestMethod]
+    [DataRow(4)]
+    [DataRow(6)]
+    [DataRow(8)]
+    public void NormalizationActivationFusionMatchesSeparateKernels(int groups)
+    {
+        RequireDevice();
+        var input = VisionLayer.Input(24, 9, 7);
+        var x = input.Conv2D(24, padding: 1, groups: groups);
+        var branch = x.BatchNorm().Swish().Conv2D(24, 1, groups: groups, bias: false).BatchNorm().ReLU();
+        var output = branch.Plus(x).BatchNorm().Sigmoid().GlobalAveragePool2D();
+        using var fused = new VisionTrainer(output, 5, VisionLoss.MeanSquaredError);
+        using var separate = new VisionTrainer(output, 5, VisionLoss.MeanSquaredError, fuse: false);
+        Assert.AreEqual(3, fused.FusedBlocks);
+        foreach (var n in new[] { 5, 2, 5 })
+        {
+            var batch = new VisionBatch(Images(n * input.Elements), Images(n * output.Elements));
+            var expected = separate.Train(batch, 0.003f);
+            Assert.AreEqual(expected, fused.Train(batch, 0.003f));
+            Assert.AreEqual(separate.Evaluate(batch), fused.Evaluate(batch));
+        }
+        using var a = new MemoryStream();
+        using var b = new MemoryStream();
+        fused.Save(a);
+        separate.Save(b);
+        CollectionAssert.AreEqual(b.ToArray(), a.ToArray());
+        CheckOnnx(fused, Images(2 * input.Elements), 2, 24, 9, 7);
     }
 
     /// <summary>Checks graph replay, exact partial batches, fusion and a resumed dropout/Adam update.</summary>
@@ -250,10 +314,12 @@ public class VisionTrainerTests
 
     /// <summary>Compares plain, momentum and Nesterov SGD to scalar updates with changing rates and L2 decay.</summary>
     [TestMethod]
-    [DataRow(0f, false)]
-    [DataRow(0.75f, false)]
-    [DataRow(0.75f, true)]
-    public void SgdMatchesCpuAfterRestore(float momentum, bool nesterov)
+    [DataRow(0f, false, false)]
+    [DataRow(0.75f, false, false)]
+    [DataRow(0.75f, true, false)]
+    [DataRow(0.75f, false, true)]
+    [DataRow(0.75f, true, true)]
+    public void SgdMatchesCpuAfterRestore(float momentum, bool nesterov, bool scheduled)
     {
         RequireDevice();
         var model = VisionLayer.Input(1, 1, 1).Dense(1, bias: false);
@@ -270,8 +336,10 @@ public class VisionTrainerTests
             var target = step % 2 == 0 ? -0.25f : 0.5f;
             var batch = new VisionBatch(images, new[] { target });
             var gradient = 2 * (weight - target) + decay * weight;
-            velocity = momentum * velocity + gradient;
-            weight -= rate * (nesterov ? gradient + momentum * velocity : velocity);
+            var scheduledMomentum = nesterov ? 0.9f - 0.1f * step : 0.1f * Math.Abs(step - 2);
+            var coefficient = scheduled ? scheduledMomentum : momentum;
+            velocity = coefficient * velocity + gradient;
+            weight -= rate * (nesterov ? gradient + coefficient * velocity : velocity);
             if (step == 3)
             {
                 using var saved = new MemoryStream();
@@ -280,11 +348,50 @@ public class VisionTrainerTests
                 saved.Position = 0;
                 trainer.Restore(saved);
             }
-            trainer.Train(batch, rate, decay);
+            trainer.Train(batch, new TrainingParameters(rate, decay, scheduled ? coefficient : null));
             trainer.Predict(images, prediction);
             Assert.AreEqual(weight, prediction[0], 1e-6);
         }
         Assert.AreEqual(6, trainer.Updates);
+    }
+
+    /// <summary>Changing beta1 must correct by the product of the actual decays, including after restore.</summary>
+    [TestMethod]
+    public void ScheduledAdamWMatchesCpuAcrossFixedAndVariableMomentum()
+    {
+        RequireDevice();
+        var model = VisionLayer.Input(1, 1, 1).Dense(1, bias: false);
+        using var trainer = new VisionTrainer(model, 1, new AdamW(0.7, 0.95, 0.05f), VisionLoss.MeanSquaredError);
+        var images = new float[] { 1 };
+        var prediction = new float[1];
+        trainer.Predict(images, prediction);
+        double weight = prediction[0], m = 0, v = 0, product = 1;
+        double?[] momenta = [null, null, 0.9, 0.4, null, 0.8];
+        for (var i = 0; i < momenta.Length; ++i)
+        {
+            var beta1 = momenta[i] ?? 0.7;
+            var target = i % 2 == 0 ? -0.5f : 0.25f;
+            var gradient = 2 * (weight - target);
+            product *= beta1;
+            m = beta1 * m + (1 - beta1) * gradient;
+            v = 0.95 * v + 0.05 * gradient * gradient;
+            var direction = m / (1 - product) / (Math.Sqrt(v / (1 - Math.Pow(0.95, i + 1))) + 0.05);
+            var p = new TrainingParameters(0.1f / (1 + i), 0.02f * i, momenta[i]);
+            weight -= p.LearningRate * (direction + p.WeightDecay * weight);
+            var batch = new VisionBatch(images, new[] { target });
+            if (i == 2 || i == 4)
+            {
+                using var saved = new MemoryStream();
+                trainer.Save(saved);
+                trainer.Train(batch, new TrainingParameters(0.5f, Momentum: 0.1));
+                saved.Position = 0;
+                trainer.Restore(saved);
+            }
+            trainer.Train(batch, p);
+            trainer.Predict(images, prediction);
+            Assert.AreEqual(weight, prediction[0], 1e-6);
+        }
+        Assert.AreEqual(2, trainer.GraphCount);
     }
 
     /// <summary>Checks non-default AdamW bias corrections, decoupled decay and checkpoint configuration matching.</summary>
@@ -492,7 +599,7 @@ public class VisionTrainerTests
         using var device = model.Compile(data, 2);
         using var explicitPixels = model.Compile(data, 2);
         var start = 0;
-        var actual = device.RunDataset(data, [0, 1, 2], null, _ => 0.01f, 0, default, batch =>
+        var actual = device.RunDataset(data, [0, 1, 2], null, (_, _) => new(0.01f), default, batch =>
         {
             transforms.AsSpan(start, batch.Length).CopyTo(batch);
             start += batch.Length;
@@ -583,17 +690,21 @@ public class VisionTrainerTests
 
     /// <summary>Replays augmentation, shuffle, dropout, normalization and optimizer state across a restart.</summary>
     [TestMethod]
-    public void DeterministicFitIsBitwiseReproducibleAcrossEpochCheckpoints()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DeterministicFitIsBitwiseReproducibleAcrossEpochCheckpoints(bool oneCycle)
     {
         RequireDevice();
         var train = new ImageDataset(13, ImageFormat.Bgr24, 3, 8, 8, Read);
         var model = Sequential(Conv2D(8, padding: 1), ReLU(), MaxPool2D(), BatchNorm(),
             Conv2D(8, padding: 1), ReLU(), MaxPool2D(), Dropout(0.25f), Dense(100));
         var rate = LearningRates.WarmupCosine(0.01f, updates: 12);
-        ImageFitOptions Options(int epochs) => new(epochs, rate)
+        var cycle = TrainingSchedules.OneCycle(0.01f, updates: 12);
+        ImageFitOptions Options(int epochs)
         {
-            Augmentation = new(2, horizontalFlip: true)
-        };
+            var fit = oneCycle ? new ImageFitOptions(epochs, cycle) : new ImageFitOptions(epochs, rate);
+            return fit with { Augmentation = new(2, horizontalFlip: true) };
+        }
         var options = Options(3);
         using var continuous = model.Compile(train, 4, seed: 17);
         var expected = new List<VisionEpoch>();
@@ -683,6 +794,121 @@ public class VisionTrainerTests
             Assert.AreEqual(training.TrainEpoch(rate, 0.1f), epoch.Training);
         }
         Assert.AreEqual(reference.EvaluateImages(data), trainer.EvaluateImages(data));
+    }
+
+    /// <summary>Epoch tuning sees the prior validation result. Per-batch changes do not leak into
+    /// other updates, and selecting an earlier epoch rewinds the AdamW correction.</summary>
+    [TestMethod]
+    public void EpochAndBatchPoliciesComposeBeforeGraphReplay()
+    {
+        RequireDevice();
+        var data = Split(0);
+        using var trainer = Dense(2).Compile(data, 2);
+        var training = new ImageTraining(trainer, data);
+        training.TrainEpoch(_ => 0.01f);
+        var cycle = training.OneCycle(3, 0.1f, weightDecay: 0.01f);
+        var history = new List<VisionEpoch>();
+        var batches = new List<BatchContext>();
+        using var expected = new MemoryStream();
+        var options = new ImageFitOptions(3, cycle)
+        {
+            TuneEpoch = (epoch, settings) =>
+            {
+                Assert.AreEqual(history.Count + 1, epoch.Epoch);
+                Assert.AreEqual(epoch.Epoch * 2, epoch.Update);
+                Assert.AreEqual(2, epoch.UpdatesPerEpoch);
+                Assert.AreEqual(history.Count == 0 ? null : history[^1], epoch.Previous);
+                if (epoch.Epoch == 2 && epoch.Previous is { HasValidation: true })
+                {
+                    return settings with { Schedule = _ => new(0.05f, 0.02f, 0.8), Augmentation = new(0, true) };
+                }
+                Assert.AreEqual(epoch.Epoch == 3, settings.Augmentation.HorizontalFlip);
+                return settings;
+            },
+            TuneBatch = (batch, parameters) =>
+            {
+                batches.Add(batch);
+                var baseline = batch.Epoch == 1 ? cycle(batch.Update) : new TrainingParameters(0.05f, 0.02f, 0.8);
+                Assert.AreEqual(baseline, parameters);
+                return parameters with { WeightDecay = 0.001f * batch.Update, Momentum = 0.9 - 0.01 * batch.Update };
+            }
+        };
+        var best = training.Fit(options, Split(1), epoch =>
+        {
+            history.Add(epoch);
+            if (epoch.Epoch == 1)
+            {
+                trainer.Save(expected);
+            }
+        });
+        Assert.AreEqual(1, best.Epoch);
+        Assert.AreEqual(4, trainer.Updates);
+        CollectionAssert.AreEqual(new BatchContext[]
+        {
+            new(1, 1, 2, 2, 2), new(1, 2, 2, 1, 3),
+            new(2, 1, 2, 2, 4), new(2, 2, 2, 1, 5),
+            new(3, 1, 2, 2, 6), new(3, 2, 2, 1, 7)
+        }, batches);
+        using var actual = new MemoryStream();
+        trainer.Save(actual);
+        CollectionAssert.AreEqual(expected.ToArray(), actual.ToArray());
+
+        using var reference = Dense(2).Compile(data, 2);
+        var manual = new ImageTraining(reference, data);
+        manual.TrainEpoch(_ => 0.01f);
+        manual.TrainEpoch(i => cycle(i) with { WeightDecay = 0.001f * i, Momentum = 0.9 - 0.01 * i });
+        using var tuned = new MemoryStream();
+        reference.Save(tuned);
+        CollectionAssert.AreEqual(tuned.ToArray(), actual.ToArray());
+
+        static ImageDataset Split(int label) => new(3, ImageFormat.Planar8, 1, 1, 1, (_, pixels, labels, _) =>
+        {
+            pixels.Clear();
+            labels.Fill(label);
+        });
+    }
+
+    /// <summary>A rejected or cancelled update must not advance AdamW state, including when a slot is pending.</summary>
+    [TestMethod]
+    public void BatchPolicyFailuresLeaveUnsubmittedUpdatesUntouched()
+    {
+        RequireDevice();
+        var reads = 0;
+        var data = new ImageDataset(4, ImageFormat.Planar8, 1, 1, 1, (_, pixels, labels, _) =>
+        {
+            ++reads;
+            pixels.Clear();
+            labels.Clear();
+        });
+        using var trainer = Dense(2).Compile(data, 2);
+        var training = new ImageTraining(trainer, data);
+        var graphs = trainer.GraphCount;
+        var options = new ImageFitOptions(1, training.OneCycle(1, 0.1f));
+        using var cancellation = new CancellationTokenSource();
+        Assert.ThrowsExactly<OperationCanceledException>(() => training.Fit(options with
+        {
+            TuneBatch = (batch, p) =>
+            {
+                if (batch.Batch == 2)
+                {
+                    cancellation.Cancel();
+                }
+                return p;
+            }
+        }, cancellationToken: cancellation.Token));
+        using var before = new MemoryStream();
+        trainer.Save(before);
+        foreach (var invalid in new TrainingParameters[] { new(0), new(0.1f, -1), new(0.1f, 0, double.NaN) })
+        {
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+                training.Fit(options with { TuneBatch = (_, _) => invalid }));
+        }
+        Assert.AreEqual(1, reads);
+        Assert.AreEqual(1, trainer.Updates);
+        Assert.AreEqual(graphs, trainer.GraphCount);
+        using var after = new MemoryStream();
+        trainer.Save(after);
+        CollectionAssert.AreEqual(before.ToArray(), after.ToArray());
     }
 
     /// <summary>Early stopping restores all state, including SGD velocity, running statistics and schedule position.</summary>

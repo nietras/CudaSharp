@@ -7,6 +7,42 @@ namespace CudaSharp.Vision.Test;
 [TestClass]
 public sealed class LearningRatesTests
 {
+    /// <summary>Checks both cosine phases, inverse momentum, absolute indexing and exact endpoints.</summary>
+    [TestMethod]
+    public void OneCycleUsesTheSamePhaseForRateAndMomentum()
+    {
+        var cycle = TrainingSchedules.OneCycle(1, updates: 9, firstUpdate: 7, warmupFraction: 0.25,
+            divFactor: 4, finalDivFactor: 10, minMomentum: 0.7, maxMomentum: 0.9, weightDecay: 0.01f);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => cycle(6));
+        Assert.AreEqual(new TrainingParameters(0.25f, 0.01f, 0.9), cycle(7));
+        Assert.AreEqual(0.625f, cycle(8).LearningRate, 1e-6f);
+        Assert.AreEqual(0.8, cycle(8).Momentum!.Value, 1e-12);
+        Assert.AreEqual(new TrainingParameters(1, 0.01f, 0.7), cycle(9));
+        Assert.AreEqual(0.5125f, cycle(12).LearningRate, 1e-6f);
+        Assert.AreEqual(0.8, cycle(12).Momentum!.Value, 1e-12);
+        Assert.AreEqual(new TrainingParameters(0.025f, 0.01f, 0.9), cycle(15));
+        Assert.AreEqual(cycle(15), cycle(int.MaxValue));
+        Assert.AreEqual(1f, cycle(9).LearningRate);
+    }
+
+    /// <summary>Short cycles cannot lose the peak to rounding when an interior update exists.</summary>
+    [TestMethod]
+    public void OneCycleHandlesTinyRunsAndRejectsInvalidBounds()
+    {
+        var single = TrainingSchedules.OneCycle(1, 1, cycleMomentum: false);
+        Assert.AreEqual(new TrainingParameters(0.04f), single(0));
+        Assert.AreEqual(new TrainingParameters(0.000004f), single(1));
+        var two = TrainingSchedules.OneCycle(1, 2, cycleMomentum: false);
+        Assert.AreEqual(single(1), two(1));
+        var three = TrainingSchedules.OneCycle(1, 3, warmupFraction: 0.99);
+        Assert.AreEqual(1f, three(1).LearningRate);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingSchedules.OneCycle(1, 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingSchedules.OneCycle(1, 3, warmupFraction: double.NaN));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingSchedules.OneCycle(1, 3, maxMomentum: 0.5));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingSchedules.OneCycle(float.Epsilon, 3));
+        Assert.ThrowsExactly<ArgumentException>(() => new ImageFitOptions(1, single) { WeightDecay = 1 });
+    }
+
     /// <summary>Small rounding differences during warmup change the reference MNIST training trajectory.</summary>
     [TestMethod]
     public void DefaultSchedulePreservesMnistUpdateRates()

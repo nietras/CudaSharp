@@ -120,6 +120,7 @@ public sealed partial class VisionTrainer
             {
                 Operation.BatchNorm => step.Layer.Channels,
                 Operation.Dense => Blocks(a.Count, 8),
+                Operation.Conv => Blocks(a.Count / step.OutputTile),
                 _ => Blocks(a.Count)
             };
             Launch($"f{i}", blocks, a);

@@ -8,15 +8,22 @@ namespace CudaSharp.Vision;
 
 public sealed partial class VisionTrainer
 {
-    /// <summary>Saves parameters, normalization statistics, optimizer settings and state, update count and training seed.</summary>
+    /// <summary>Saves parameters, normalization statistics, optimizer state including scheduled AdamW
+    /// bias correction, update count and training seed. The caller owns the schedule.</summary>
     public void Save(Stream destination)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(destination);
         using var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true);
-        writer.Write(Description());
+        var version = _beta1Product.HasValue ? ScheduledAdam : FixedVersion;
+        writer.Write(version);
+        writer.Write(Description(version));
         writer.Write(Updates);
         writer.Write(Seed);
+        if (_beta1Product is double product)
+        {
+            writer.Write(product);
+        }
         var buffer = new float[Math.Max(ParameterCount, 2 * _plan.StatCount)];
         Write(_parameters, ParameterCount);
         for (var i = 0; i < Optimizer.StateBuffers; ++i)
@@ -39,16 +46,27 @@ public sealed partial class VisionTrainer
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(source);
         using var reader = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
-        var description = Description();
+        var version = reader.ReadString();
+        var scheduled = version == ScheduledAdam && Optimizer is AdamW;
+        if (!scheduled && version != FixedVersion)
+        {
+            throw new InvalidDataException("Checkpoint optimizer or format does not match.");
+        }
+        var description = Description(version);
         if (!reader.ReadBytes(description.Length).AsSpan().SequenceEqual(description))
         {
             throw new InvalidDataException("Checkpoint architecture, objective, optimizer or format does not match.");
         }
         var updates = reader.ReadInt32();
         var seed = reader.ReadInt32();
+        double? product = scheduled ? reader.ReadDouble() : null;
+        if (product is double value && (!(value >= 0 && value < 1) || updates == 0))
+        {
+            throw new InvalidDataException("Invalid AdamW first-moment product.");
+        }
         var state = new float[StateSize];
         source.ReadExactly(MemoryMarshal.AsBytes(state.AsSpan()));
-        RestoreState(state, updates, seed);
+        RestoreState(state, updates, seed, product);
     }
 
     int StateSize => checked(ParameterCount + OptimizerStateSize + 2 * _plan.StatCount);
@@ -60,7 +78,7 @@ public sealed partial class VisionTrainer
         Download(_stats, state[(ParameterCount + OptimizerStateSize)..]);
     }
 
-    void RestoreState(float[] state, int updates, int seed)
+    void RestoreState(float[] state, int updates, int seed, double? product)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (updates < 0 || Array.Exists(state, x => !float.IsFinite(x)))
@@ -75,6 +93,7 @@ public sealed partial class VisionTrainer
             Upload(_stats, state.AsSpan(ParameterCount + OptimizerStateSize));
             Updates = updates;
             Seed = seed;
+            _beta1Product = product;
         }
         finally
         {
@@ -82,18 +101,18 @@ public sealed partial class VisionTrainer
         }
     }
 
-    byte[] Description()
+    const string DefaultAdam = "CudaSharp.Vision/1";
+    const string ScheduledAdam = "CudaSharp.Vision/3";
+    string FixedVersion => Optimizer is AdamW { Beta1: 0.9, Beta2: 0.999, Epsilon: 1e-8f }
+        ? DefaultAdam : "CudaSharp.Vision/2";
+
+    byte[] Description(string version)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
         // Version 1 implicitly specifies default AdamW and stores its two moments consecutively.
-        if (Optimizer is AdamW { Beta1: 0.9, Beta2: 0.999, Epsilon: 1e-8f })
+        if (version != DefaultAdam)
         {
-            writer.Write("CudaSharp.Vision/1");
-        }
-        else
-        {
-            writer.Write("CudaSharp.Vision/2");
             switch (Optimizer)
             {
                 case AdamW adam:

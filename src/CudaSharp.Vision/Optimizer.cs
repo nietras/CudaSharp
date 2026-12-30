@@ -5,14 +5,12 @@ namespace CudaSharp.Vision;
 /// <summary>Immutable update rule for a <see cref="VisionTrainer"/>. State belongs to each trainer,
 /// so the same configuration can be used for independent models.</summary>
 /// <remarks>The optimizer is specialized at <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html">graph</see>
-/// creation. Learning rate and weight decay are supplied at each update.</remarks>
+/// creation. Learning rate, weight decay and momentum can change at each update.</remarks>
 public abstract class Optimizer
 {
     private protected Optimizer() { }
 
     internal abstract int StateBuffers { get; }
-
-    internal virtual (float First, float Second) Corrections(int step) => (1, 1);
 }
 
 /// <summary>Bias-corrected Adam with decoupled weight decay and epsilon outside the square root.</summary>
@@ -49,13 +47,11 @@ public sealed class AdamW : Optimizer
     public override string ToString() => $"AdamW(beta1={Beta1}, beta2={Beta2}, epsilon={Epsilon})";
 
     internal override int StateBuffers => 2;
-
-    internal override (float First, float Second) Corrections(int step) =>
-        ((float)(1 / (1 - Math.Pow(Beta1, step))), (float)(1 / (1 - Math.Pow(Beta2, step))));
 }
 
 /// <summary>Stochastic gradient descent with optional momentum or Nesterov acceleration.
-/// Weight decay is an L2 gradient penalty applied before momentum.</summary>
+/// Weight decay is an L2 gradient penalty applied before momentum. Configure nonzero momentum
+/// to allocate velocity for momentum schedules. Plain SGD keeps no velocity buffer.</summary>
 /// <remarks>Uses the undampened convention in <see href="https://docs.pytorch.org/docs/stable/generated/torch.optim.SGD.html"/>.</remarks>
 public sealed class Sgd : Optimizer
 {

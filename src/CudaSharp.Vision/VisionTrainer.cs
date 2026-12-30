@@ -54,14 +54,16 @@ public sealed partial class VisionTrainer : IDisposable
     IntPtr _hostImages;
     readonly Args[] _args;
     readonly Dictionary<(Mode Mode, int Count, ImageFormat Format, int Slot), CUgraphExec> _graphs = [];
+    // Null while beta1 is constant: legacy checkpoints recover its product from the update count.
+    double? _beta1Product;
     bool _disposed;
 
     enum Mode { Train, Evaluate, Predict }
 
     // Matches Control and Args in VisionKernels. Graphs capture pointers, never changing scalar values.
     [StructLayout(LayoutKind.Sequential)]
-    readonly record struct Control(float Rate, float Decay, float Correction1, float Correction2, int Seed,
-        int Augment = 0)
+    readonly record struct Control(float Rate, float Decay, float Correction1, float Correction2,
+        float Coefficient, int Seed, int Augment = 0)
     {
     }
 
@@ -187,7 +189,7 @@ public sealed partial class VisionTrainer : IDisposable
             a.Rate = l.Rate;
             a.P = Offset(_parameters, step.ParameterOffset);
             a.DP = Offset(_gradients, step.ParameterOffset);
-            if (step.Fused || l.Op == Operation.MaxPool)
+            if (step.Output.Op == Operation.MaxPool)
             {
                 a.Aux = Allocate(step.Fused ? (count - 1) / sizeof(float) + 1 : count);
             }
@@ -222,11 +224,15 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new ArgumentException("Expected a positive finite rate and nonnegative finite weight decay.");
         }
-        return Run(batch, Mode.Train, learningRate, weightDecay);
+        return Train(batch, new TrainingParameters(learningRate, weightDecay));
     }
 
+    /// <summary>Runs one update with optional SGD momentum or AdamW beta1 override.</summary>
+    /// <remarks>Reuses the same <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html">CUDA graph</see>.</remarks>
+    public VisionMetrics Train(VisionBatch batch, TrainingParameters parameters) => Run(batch, Mode.Train, parameters);
+
     /// <summary>Scores a batch with dropout disabled and frozen normalization statistics.</summary>
-    public VisionMetrics Evaluate(VisionBatch batch) => Run(batch, Mode.Evaluate, 0, 0);
+    public VisionMetrics Evaluate(VisionBatch batch) => Run(batch, Mode.Evaluate, default);
 
     /// <summary>Predicts probabilities for classification or raw values for regression.</summary>
     public void Predict(ReadOnlySpan<float> images, Span<float> output)
@@ -278,12 +284,12 @@ public sealed partial class VisionTrainer : IDisposable
         return images.Length / InputSize;
     }
 
-    VisionMetrics Run(VisionBatch batch, Mode mode, float rate, float decay)
+    VisionMetrics Run(VisionBatch batch, Mode mode, TrainingParameters parameters)
     {
         var n = BatchSize(batch.Images.Span);
         var labels = Host(_hostLabels, ControlSize + 2 * _capacity * OutputSize);
-        var step = checked(Updates + 1);
-        var control = Schedule(step, rate, decay);
+        double? product = null;
+        var control = mode == Mode.Train ? Schedule(parameters, out product) : default;
         MemoryMarshal.Write(MemoryMarshal.AsBytes(labels), in control);
         var targets = labels.Slice(ControlSize, _capacity * OutputSize);
         var masks = labels[(ControlSize + targets.Length)..];
@@ -355,7 +361,8 @@ public sealed partial class VisionTrainer : IDisposable
         }
         if (mode == Mode.Train)
         {
-            Updates = step;
+            _beta1Product = product;
+            Updates++;
         }
         return new(used, loss / used, error / used);
     }
@@ -398,6 +405,7 @@ public sealed partial class VisionTrainer : IDisposable
     {
         float[]? checkpoint = null;
         int bestUpdates = 0, bestSeed = 0;
+        double? bestProduct = null;
         VisionEpoch selected = default;
         for (var i = 0; i < epochs; ++i)
         {
@@ -416,6 +424,7 @@ public sealed partial class VisionTrainer : IDisposable
                 DownloadState(checkpoint);
                 bestUpdates = Updates;
                 bestSeed = Seed;
+                bestProduct = _beta1Product;
             }
             progress?.Invoke(result);
             if (result.Epoch - selected.Epoch >= patience)
@@ -425,19 +434,45 @@ public sealed partial class VisionTrainer : IDisposable
         }
         if (checkpoint != null)
         {
-            RestoreState(checkpoint, bestUpdates, bestSeed);
+            RestoreState(checkpoint, bestUpdates, bestSeed, bestProduct);
         }
         return selected;
     }
 
-    Control Schedule(int step, float rate, float decay)
+    Control Schedule(TrainingParameters parameters, out double? product)
     {
-        if (rate == 0)
+        var (rate, decay, momentum) = parameters;
+        LearningRates.CheckRate(rate, nameof(parameters.LearningRate));
+        TrainingParameters.CheckDecay(decay);
+        if (momentum is double value && !(value >= 0 && value < 1))
         {
-            return default;
+            throw new ArgumentOutOfRangeException(nameof(parameters.Momentum));
         }
-        var (first, second) = Optimizer.Corrections(step);
-        return new(rate, decay, first, second, unchecked(Seed + step));
+        var step = checked(Updates + 1);
+        var seed = unchecked(Seed + step);
+        product = null;
+        if (Optimizer is AdamW adam)
+        {
+            var beta1 = momentum ?? adam.Beta1;
+            if (_beta1Product.HasValue || beta1 != adam.Beta1)
+            {
+                product = (_beta1Product ?? Math.Pow(adam.Beta1, Updates)) * beta1;
+            }
+            var first = (float)(1 / (1 - (product ?? Math.Pow(adam.Beta1, step))));
+            var second = (float)(1 / (1 - Math.Pow(adam.Beta2, step)));
+            return new(rate, decay, first, second, (float)(1 - beta1), seed);
+        }
+        var sgd = (Sgd)Optimizer;
+        var coefficient = (float)(momentum ?? sgd.Momentum);
+        if (coefficient >= 1 || (sgd.Nesterov && coefficient == 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(parameters.Momentum));
+        }
+        if (sgd.Momentum == 0 && coefficient != 0)
+        {
+            throw new InvalidOperationException("Compile SGD with nonzero momentum to schedule velocity updates.");
+        }
+        return new(rate, decay, 1, 1, coefficient, seed);
     }
 
     Span<float> FloatInput(int length)

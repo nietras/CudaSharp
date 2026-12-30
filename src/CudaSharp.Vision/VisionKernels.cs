@@ -4,7 +4,7 @@ static class VisionKernels
 {
     public const string Source = """
         struct Control {
-            float rate, decay, correction1, correction2;
+            float rate, decay, correction1, correction2, coefficient;
             unsigned seed;
             int augment;
         };
@@ -41,7 +41,7 @@ static class VisionKernels
         }
 
         template<int C, int H, int W, int O, int Y, int X, int K, int S, int P, int G,
-                 bool Bias, int Pool, bool Relu, bool Add, int Tile>
+                 bool Bias, int Pool, bool Relu, bool Add, int Tile, int Outputs>
         struct Conv {
             static constexpr int IC = C/G, OC = O/G, F = IC*K*K, A = X*Y;
             static __device__ float pixel(Args a, int nc, int y, int x) {
@@ -53,31 +53,42 @@ static class VisionKernels
             }
             static __device__ void forward(Args a) {
                 int i = index();
-                if (i >= a.count) return;
-                int o = i/A%O, nc = i/(A*O)*C + o/OC*IC;
+                if (i >= a.count/Outputs) return;
+                // Each thread reuses a pixel across adjacent filters in the same group.
+                int plane = i/A*Outputs, o = plane%O, nc = plane/O*C + o/OC*IC;
                 int y = i/X%Y*Pool*S-P, x = i%X*Pool*S-P;
-                float v[Pool*Pool];
+                float v[Outputs][Pool*Pool];
                 #pragma unroll
-                for (int r = 0; r < Pool*Pool; ++r) v[r] = Bias ? a.p[O*F+o] : 0.f;
-                #pragma unroll 1
+                for (int t = 0; t < Outputs; ++t) {
+                    #pragma unroll
+                    for (int r = 0; r < Pool*Pool; ++r) v[t][r] = Bias ? a.p[O*F+o+t] : 0.f;
+                }
+                #pragma unroll (K == 1 ? 8 : 1)
                 for (int c = 0; c < IC; ++c) {
                     #pragma unroll
                     for (int k = 0; k < K*K; ++k) {
-                        float w = a.p[o*F+c*K*K+k];
                         #pragma unroll
-                        for (int r = 0; r < Pool*Pool; ++r)
-                            v[r] += w * pixel(a, nc+c, y+k/K+r/Pool*S, x+k%K+r%Pool*S);
+                        for (int r = 0; r < Pool*Pool; ++r) {
+                            float p = pixel(a, nc+c, y+k/K+r/Pool*S, x+k%K+r%Pool*S);
+                            #pragma unroll
+                            for (int t = 0; t < Outputs; ++t)
+                                v[t][r] += a.p[(o+t)*F+c*K*K+k] * p;
+                        }
                     }
                 }
-                if (Pool == 1) { a.y[i] = v[0]; return; }
-                float best = Relu ? 0.f : v[0];
-                int arg = Relu ? -1 : 0;
                 #pragma unroll
-                for (int r = 0; r < Pool*Pool; ++r) {
-                    if (v[r] > best) { best = v[r]; arg = r; }
+                for (int t = 0; t < Outputs; ++t) {
+                    int j = (plane+t)*A+i%A;
+                    if (Pool == 1) { a.y[j] = v[t][0]; continue; }
+                    float best = Relu ? 0.f : v[t][0];
+                    int arg = Relu ? -1 : 0;
+                    #pragma unroll
+                    for (int r = 0; r < Pool*Pool; ++r) {
+                        if (v[t][r] > best) { best = v[t][r]; arg = r; }
+                    }
+                    a.y[j] = best;
+                    if (a.training) ((signed char*)a.aux)[j] = arg;
                 }
-                a.y[i] = best;
-                if (a.training) ((signed char*)a.aux)[i] = arg;
             }
             // Gather rather than scatter: overlapping receptive fields never race.
             static __device__ void backward(Args a) {
@@ -241,7 +252,22 @@ static class VisionKernels
             }
         };
 
-        enum Op { ReLU, Swish, Sigmoid, Dropout, Add };
+        enum Op { Identity, ReLU, Swish, Sigmoid, Dropout, Add };
+        template<Op Kind> __device__ float activate(float x) {
+            if constexpr (Kind == ReLU) return fmaxf(0.f, x);
+            if constexpr (Kind == Swish) return x/(1.f+expf(-x));
+            if constexpr (Kind == Sigmoid) return 1.f/(1.f+expf(-x));
+            return x;
+        }
+        template<Op Kind> __device__ float derivative(float x, float y) {
+            if constexpr (Kind == ReLU) return y > 0.f;
+            if constexpr (Kind == Swish) {
+                float s = 1.f/(1.f+expf(-x));
+                return s + y*(1.f-s);
+            }
+            if constexpr (Kind == Sigmoid) return y*(1.f-y);
+            return 1.f;
+        }
         template<Op Kind, bool Acc, bool AccSkip> struct Point {
             // Counter-based mask: backward recomputes the same decision without another tensor.
             static __device__ float mask(Args a, unsigned i) {
@@ -254,38 +280,33 @@ static class VisionKernels
                 int i = index();
                 if (i >= a.count) return;
                 float x = a.x[i];
-                if (Kind == ReLU) a.y[i] = fmaxf(0.f, x);
-                if (Kind == Swish) a.y[i] = x/(1.f+expf(-x));
-                if (Kind == Sigmoid) a.y[i] = 1.f/(1.f+expf(-x));
-                if (Kind == Dropout) a.y[i] = x * mask(a, i);
-                if (Kind == Add) a.y[i] = x + a.skip[i];
+                if constexpr (Kind == Dropout) a.y[i] = x * mask(a, i);
+                else if constexpr (Kind == Add) a.y[i] = x + a.skip[i];
+                else a.y[i] = activate<Kind>(x);
             }
             static __device__ void backward(Args a) {
                 int i = index();
                 if (i >= a.count) return;
                 float g = a.dy[i];
-                if (Kind == ReLU) g *= a.y[i] > 0.f;
-                if (Kind == Swish) {
-                    float s = 1.f/(1.f+expf(-a.x[i]));
-                    g *= s + a.y[i]*(1.f-s);
-                }
-                if (Kind == Sigmoid) g *= a.y[i]*(1.f-a.y[i]);
-                if (Kind == Dropout) g *= mask(a, i);
-                if (Kind == Add) put<AccSkip>(a.dskip, i, g);
+                if constexpr (Kind == Dropout) g *= mask(a, i);
+                else if constexpr (Kind == Add) put<AccSkip>(a.dskip, i, g);
+                else g *= derivative<Kind>(a.x[i], a.y[i]);
                 put<Acc>(a.dx, i, g);
             }
         };
 
-        template<int C, int Area, bool Add> struct Norm {
+        template<int C, int Area, bool Add, Op Activation> struct Norm {
             static __device__ int pos(int j) { return (j/Area*C+blockIdx.x)*Area+j%Area; }
             static __device__ void forward(Args a) {
                 int c = blockIdx.x, m = a.n*Area;
                 float mean = a.aux[c], var = a.aux[C+c];
                 if (a.training) {
                     float s = 0.f;
+                    #pragma unroll 4
                     for (int j = threadIdx.x; j < m; j += 256) s += a.x[pos(j)];
                     mean = sum(s)/m;
                     s = 0.f;
+                    #pragma unroll 4
                     for (int j = threadIdx.x; j < m; j += 256) {
                         float d = a.x[pos(j)]-mean;
                         s += d*d;
@@ -298,26 +319,37 @@ static class VisionKernels
                         a.aux[3*C+c] = rsqrtf(var+1.e-5f);
                     }
                 }
-                float scale = a.p[c]*rsqrtf(var+1.e-5f);
+                float scale = a.p[c]*rsqrtf(var+1.e-5f), bias = a.p[C+c];
+                #pragma unroll 4
                 for (int j = threadIdx.x; j < m; j += 256) {
                     int i = pos(j);
-                    a.y[i] = (a.x[i]-mean)*scale+a.p[C+c];
+                    a.y[i] = activate<Activation>((a.x[i]-mean)*scale+bias);
                 }
             }
             static __device__ void backward(Args a) {
                 int c = blockIdx.x, m = a.n*Area;
                 float mean = a.aux[2*C+c], inv = a.aux[3*C+c], dg = 0.f, db = 0.f;
+                float scale = a.p[c]*inv, bias = a.p[C+c];
+                #pragma unroll 4
                 for (int j = threadIdx.x; j < m; j += 256) {
                     int i = pos(j);
-                    dg += a.dy[i]*(a.x[i]-mean)*inv;
-                    db += a.dy[i];
+                    float g = a.dy[i];
+                    if constexpr (Activation != Identity) {
+                        float z = (a.x[i]-mean)*scale+bias;
+                        // All consumers have contributed. Reuse this adjoint for the second pass.
+                        g = __fmul_rn(g, derivative<Activation>(z, a.y[i]));
+                        a.dy[i] = g;
+                    }
+                    dg += g*(a.x[i]-mean)*inv;
+                    db += g;
                 }
                 dg = sum(dg);
                 db = sum(db);
                 if (!threadIdx.x) { a.dp[c] = dg; a.dp[C+c] = db; }
+                #pragma unroll 4
                 for (int j = threadIdx.x; j < m; j += 256) {
                     int i = pos(j);
-                    float dx = a.p[c]*inv*(a.dy[i]-(db+(a.x[i]-mean)*inv*dg)/m);
+                    float dx = scale*(a.dy[i]-(db+(a.x[i]-mean)*inv*dg)/m);
                     put<Add>(a.dx, i, dx);
                 }
             }
@@ -419,26 +451,26 @@ static class VisionKernels
             a.p[2*n+1] = error;
         }
 
-        __device__ void adamW(Args a, float blend1, float blend2, float epsilon) {
+        __device__ void adamW(Args a, float blend2, float epsilon) {
             int i = index();
             if (i >= a.count) return;
             Control c = *a.control;
             float g = a.dp[i];
             float &m = a.aux[i], &v = a.aux[a.count+i];
-            m += blend1*(g-m);
+            m += c.coefficient*(g-m);
             v += blend2*(g*g-v);
             a.p[i] -= c.rate*(m*c.correction1/(sqrtf(v*c.correction2)+epsilon) + c.decay*a.p[i]);
         }
 
-        template<bool Nesterov> __device__ void sgd(Args a, float momentum) {
+        template<bool Velocity, bool Nesterov> __device__ void sgd(Args a) {
             int i = index();
             if (i >= a.count) return;
             Control c = *a.control;
             float g = a.dp[i] + c.decay*a.p[i];
-            if (momentum != 0.f) {
-                float velocity = momentum*a.aux[i] + g;
+            if constexpr (Velocity) {
+                float velocity = c.coefficient*a.aux[i] + g;
                 a.aux[i] = velocity;
-                g = Nesterov ? g + momentum*velocity : velocity;
+                g = Nesterov ? g + c.coefficient*velocity : velocity;
             }
             a.p[i] -= c.rate*g;
         }
