@@ -1,0 +1,192 @@
+﻿using System;
+using System.Globalization;
+using CudaSharp.Vision;
+
+namespace CudaSharp.Mnist;
+
+enum DatasetKind
+{
+    Mnist, Fashion, Cifar10, Cifar100, TinyImageNet, ImageNet, ImageNet100, ImageNet1000
+}
+
+static class DatasetKinds
+{
+    internal static bool IsImageNet(this DatasetKind dataset) =>
+        dataset is DatasetKind.ImageNet or DatasetKind.ImageNet100 or DatasetKind.ImageNet1000;
+}
+
+sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFormat Format,
+    ImageFitOptions Fit, int BatchSize, Optimizer Optimizer, int Seed, bool Fuse,
+    int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save)
+{
+    internal const string Help = """
+        --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
+                [--network compact|fast-mnist|fashion|airbench|resnet|mobile]
+                [--bit1] [--epochs N] [--batch-size N] [--lr RATE] [--seed N] [--deterministic] [--augment]
+                [--optimizer adamw|sgd|nesterov] [--momentum RATE] [--weight-decay RATE]
+                [--validation-size N] [--best] [--patience N]
+                [--data-dir PATH] [--image-size N] [--save MODEL.onnx] [--unfused]
+        Default: one shuffled compact MNIST epoch, 8-bit grayscale, batch 160, peak AdamW rate 0.012.
+        --lr overrides the model's peak rate. SGD defaults to zero momentum, Nesterov to 0.9.
+        Weight decay defaults to zero (decoupled for AdamW, L2 penalty for SGD and Nesterov).
+        Defaults: compact (MNIST), fashion, airbench (CIFAR-10), resnet (CIFAR-100/Tiny), mobile (ImageNet).
+        --bit1 thresholds pixels at 128. --fashion selects Fashion-MNIST and implies --train.
+        --seed (default 42) controls initialization, shuffle, augmentation and dropout. Training is deterministic
+        with the same data, seed, settings, GPU and software. --deterministic is accepted for compatibility.
+        --augment adds random horizontal flips and reflected crops to CIFAR and Tiny ImageNet training.
+        --data-dir selects a cache directory dedicated to the chosen dataset.
+        ImageNet accepts Hugging Face ILSVRC/imagenet-1k Parquet shards in --data-dir or its data subfolder.
+        Parquet training shuffles row groups, then images within each group. No extraction or second copy.
+        Also supported: train/<class> and val/<class> images or ILSVRC2012_img_train.tar and ILSVRC2012_img_val.tar.
+        Archive validation caches verified TFDS validation_labels.txt. --validation-size needs only training data.
+        imagenet-100 selects the CMC synsets by image.path in Parquet, or accepts a prepared 100-class tree.
+        imagenet-1000 requires 1,000 classes. Use imagenet for arbitrary class counts.
+        Labels follow ordinal class names or the original Parquet label IDs. --image-size defaults to 224.
+        ImageNet uses random resized crops and horizontal flips; evaluation uses an 87.5% center crop.
+        --validation-size holds out N training images (fixed shuffle for ImageNet, tail otherwise).
+        --best validates after each epoch and restores the lowest-loss checkpoint. Requires validation data.
+        --patience N implies --best and stops after N consecutive epochs without lower validation loss.
+        Without --best or --patience only the final epoch is scored. Test splits never select checkpoints.
+        Epoch time includes shuffle, reading, transfers, updates and synchronization; excludes setup and scoring.
+        Fit includes progress, validation and checkpoint selection. Total includes setup and scoring, not ONNX export.
+        ONNX expects NCHW floats scaled by 1/255 (binary for --bit1, RGB for CIFAR, BGR for ImageNet).
+        """;
+
+    internal static TrainingOptions Parse(string[] args)
+    {
+        var dataset = DatasetKind.Mnist;
+        string? network = null, save = null, directory = null;
+        int? batch = null, size = null, patience = null;
+        var optimizerName = "adamw";
+        float? rate = null, momentum = null;
+        var decay = 0f;
+        var epochs = 1;
+        var validation = 0;
+        var seed = 42;
+        var fuse = true;
+        var binary = false;
+        var best = false;
+        var augment = false;
+        for (var i = 0; i < args.Length; ++i)
+        {
+            switch (args[i])
+            {
+                case "--train":
+                case "--deterministic": break;
+                case "--unfused": fuse = false; break;
+                case "--bit1": binary = true; break;
+                case "--augment": augment = true; break;
+                case "--best": best = true; break;
+                case "--fashion": dataset = DatasetKind.Fashion; break;
+                case "--dataset": dataset = ParseDataset(Value()); break;
+                case "--network": network = Value().ToLowerInvariant(); break;
+                case "--seed": seed = Integer(); break;
+                case "--save": save = Value(); break;
+                case "--data-dir": directory = Value(); break;
+                case "--image-size": size = Integer(); break;
+                case "--epochs": epochs = Integer(); break;
+                case "--batch-size": batch = Integer(); break;
+                case "--validation-size": validation = Integer(); break;
+                case "--patience": patience = Integer(); best = true; break;
+                case "--optimizer": optimizerName = Value().ToLowerInvariant(); break;
+                case "--lr": rate = Number(); break;
+                case "--momentum": momentum = Number(); break;
+                case "--weight-decay": decay = Number(); break;
+                default: throw new ArgumentException($"Unknown training option: {args[i]}");
+            }
+
+            string Value() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"Missing value for {args[i]}");
+            int Integer() => int.Parse(Value(), CultureInfo.InvariantCulture);
+            float Number() => float.Parse(Value(), CultureInfo.InvariantCulture);
+        }
+        var model = TrainingPreset.Resolve(dataset, network);
+        Optimizer optimizer = optimizerName switch
+        {
+            "adamw" when momentum == null => new AdamW(),
+            "adamw" => throw new ArgumentException("--momentum requires SGD or Nesterov."),
+            "sgd" => new Sgd(momentum ?? 0),
+            "nesterov" => new Sgd(momentum ?? 0.9f, nesterov: true),
+            _ => throw new ArgumentException($"Unknown optimizer: {optimizerName}")
+        };
+        var batchSize = batch ?? model.BatchSize;
+        var fit = new ImageFitOptions(epochs, rate ?? model.PeakRate)
+        {
+            WeightDecay = decay,
+            Patience = patience,
+            Augmentation = !augment ? default : dataset switch
+            {
+                DatasetKind.Cifar10 or DatasetKind.Cifar100 => new(4, horizontalFlip: true),
+                DatasetKind.TinyImageNet => new(8, horizontalFlip: true),
+                _ => throw new ArgumentException("--augment requires CIFAR or Tiny ImageNet.")
+            }
+        };
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(validation);
+        if (size != null && (!dataset.IsImageNet() || size <= 0))
+        {
+            throw new ArgumentException("--image-size requires ImageNet and a positive size.");
+        }
+        if (dataset.IsImageNet() && string.IsNullOrWhiteSpace(directory))
+        {
+            throw new ArgumentException("ImageNet requires --data-dir pointing to the local dataset root.");
+        }
+        if (best && validation == 0 && dataset != DatasetKind.TinyImageNet && !dataset.IsImageNet())
+        {
+            throw new ArgumentException("--best and --patience require --validation-size for a dataset with a test split.");
+        }
+        var format = dataset switch
+        {
+            DatasetKind.Mnist or DatasetKind.Fashion when binary => ImageFormat.Bit1,
+            _ when binary => throw new ArgumentException("--bit1 is only available for MNIST and Fashion-MNIST."),
+            DatasetKind.TinyImageNet => ImageFormat.Bgr24,
+            _ when dataset.IsImageNet() => ImageFormat.Bgr24,
+            _ => ImageFormat.Planar8
+        };
+        return new(dataset, model, format, fit, batchSize, optimizer, seed, fuse,
+            validation, best, size ?? 224, directory, save);
+    }
+
+    static DatasetKind ParseDataset(string name) => name.ToLowerInvariant() switch
+    {
+        "mnist" => DatasetKind.Mnist,
+        "fashion" => DatasetKind.Fashion,
+        "cifar10" or "cifar-10" => DatasetKind.Cifar10,
+        "cifar100" or "cifar-100" => DatasetKind.Cifar100,
+        "tiny-imagenet" => DatasetKind.TinyImageNet,
+        "imagenet100" or "imagenet-100" => DatasetKind.ImageNet100,
+        "imagenet1000" or "imagenet-1000" or "imagenet-1k" => DatasetKind.ImageNet1000,
+        "imagenet" => DatasetKind.ImageNet,
+        _ => throw new ArgumentException($"Unknown dataset: {name}")
+    };
+}
+
+sealed record TrainingPreset(string Name, Func<int, VisionModule> Build,
+    int BatchSize = 160, float PeakRate = 0.003f)
+{
+    internal static TrainingPreset Resolve(DatasetKind dataset, string? network)
+    {
+        network ??= dataset switch
+        {
+            DatasetKind.Mnist => "compact",
+            DatasetKind.Fashion => "fashion",
+            DatasetKind.Cifar10 => "airbench",
+            DatasetKind.Cifar100 or DatasetKind.TinyImageNet => "resnet",
+            _ when dataset.IsImageNet() => "mobile",
+            _ => throw new ArgumentOutOfRangeException(nameof(dataset))
+        };
+        var grayscale = dataset is DatasetKind.Mnist or DatasetKind.Fashion;
+        var cifar = dataset is DatasetKind.Cifar10 or DatasetKind.Cifar100;
+        return network switch
+        {
+            "compact" => new(network, VisionModels.Compact, PeakRate: 0.012f),
+            "fashion" when grayscale => new(network, VisionModels.Fashion),
+            "fast-mnist" when grayscale => new(network, VisionModels.FastMnist, 256, 0.01f),
+            "airbench" when cifar => new(network, VisionModels.AirbenchSmall),
+            "resnet" when cifar => new(network, VisionModels.CifarResNet),
+            "resnet" when dataset == DatasetKind.TinyImageNet => new(network, VisionModels.TinyImageNet),
+            "mobile" when dataset.IsImageNet() => new(network, n => VisionModels.MobileNetV4Small(n), 64),
+            "mobile" => new(network, n => VisionModels.MobileNetV4Small(n, divisor: 4), 128),
+            _ => throw new ArgumentException($"Unsupported network '{network}' for {dataset}.")
+        };
+    }
+}

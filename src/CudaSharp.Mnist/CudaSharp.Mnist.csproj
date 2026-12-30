@@ -24,12 +24,18 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="CudaSharp.Mnist.Test" />
+    <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261220" />
+    <PackageReference Include="OpenCvSharp5.runtime.win.slim" Version="5.1.0.20261220" />
+    <PackageReference Include="OpenCvSharp5.official.runtime.linux-x64.slim" Version="5.1.0.20261220" />
+    <PackageReference Include="Parquet.Net" Version="6.1.0" />
     <PackageReference Include="System.Numerics.Tensors" Version="10.0.11" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\CudaSharp\CudaSharp.csproj" />
     <ProjectReference Include="..\CudaSharp.TileGym\CudaSharp.TileGym.csproj" />
+    <ProjectReference Include="..\CudaSharp.Vision\CudaSharp.Vision.csproj" />
   </ItemGroup>
 
   <ItemGroup>

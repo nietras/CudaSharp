@@ -1,0 +1,518 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using static CudaSharp.Vision.VisionLayer;
+using static CudaSharp.nvcuda;
+using static CudaSharp.nvrtc;
+
+namespace CudaSharp.Vision;
+
+/// <summary>Per-image objectives. Cross entropy takes a probability vector and unnormalized logits.</summary>
+public enum VisionLoss
+{
+    CrossEntropy, MeanSquaredError, MeanAbsoluteError
+}
+
+/// <summary>Contiguous NCHW images, sample-major target vectors and optional nonnegative target weights.</summary>
+/// <remarks>Regression weights are normalized per sample. For classification, the mask weights the
+/// target distribution before normalization, not the predicted logits. Samples with no remaining
+/// target weight are omitted. Producers may reuse the memory when the consumer advances.</remarks>
+public readonly record struct VisionBatch(ReadOnlyMemory<float> Images, ReadOnlyMemory<float> Targets,
+    ReadOnlyMemory<float> Mask = default)
+{
+}
+
+/// <summary>Mean loss and mean classification error (regression: mean absolute error) over labeled samples.</summary>
+public readonly record struct VisionMetrics(int Samples, double Loss, double Error)
+{
+}
+
+/// <summary>Training and optional held-out metrics for one completed epoch. Epochs are one-based
+/// within a fit. Validation is default when no held-out split was supplied.</summary>
+public readonly record struct VisionEpoch(int Epoch, VisionMetrics Training, VisionMetrics Validation)
+{
+    /// <summary>Whether this epoch was scored on a validation split.</summary>
+    public bool HasValidation => Validation.Samples != 0;
+}
+
+/// <summary>Single-caller FP32 trainer with reusable device buffers and shape-specialized CUDA graphs.</summary>
+/// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.
+/// Supply the same preprocessing for training, prediction and ONNX inference.</remarks>
+public sealed partial class VisionTrainer : IDisposable
+{
+    readonly VisionPlan _plan;
+    readonly int _capacity;
+    readonly CUcontext _context;
+    readonly CUstream _stream;
+    readonly CUmodule _module;
+    readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats;
+    readonly CUdeviceptr _control, _targets, _mask, _metrics;
+    readonly IntPtr _hostLabels, _hostResult;
+    IntPtr _hostImages;
+    readonly Args[] _args;
+    readonly Dictionary<(Mode Mode, int Count, ImageFormat Format, int Slot), CUgraphExec> _graphs = [];
+    bool _disposed;
+
+    enum Mode { Train, Evaluate, Predict }
+
+    // Matches Control and Args in VisionKernels. Graphs capture pointers, never changing scalar values.
+    [StructLayout(LayoutKind.Sequential)]
+    readonly record struct Control(float Rate, float Decay, float Correction1, float Correction2, int Seed,
+        int Augment = 0)
+    {
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Args
+    {
+        public CUdeviceptr X, Y, DX, DY, P, DP, Aux, Skip, DSkip, Control;
+        public int N, Count;
+        public float Rate;
+        public int Salt, Training;
+    }
+
+    /// <summary>Compiles the network with default AdamW. Smaller batches are accepted without padding.</summary>
+    public VisionTrainer(VisionLayer output, int batchSize, VisionLoss loss = VisionLoss.CrossEntropy,
+        int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+        : this(output, batchSize, AdamW.Default, loss, seed, deviceOrdinal, fuse)
+    {
+    }
+
+    /// <summary>Compiles the network and supplied optimizer into a single training graph for the CUDA device.</summary>
+    public VisionTrainer(VisionLayer output, int batchSize, Optimizer optimizer, VisionLoss loss = VisionLoss.CrossEntropy,
+        int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        if (!Enum.IsDefined(loss) || (loss == VisionLoss.CrossEntropy && output.Elements < 2))
+        {
+            throw new ArgumentException("Classification requires at least two logits and a valid loss.", nameof(loss));
+        }
+        _plan = new(output, fuse, loss, optimizer);
+        _capacity = batchSize;
+        Seed = seed;
+        _args = new Args[_plan.Steps.Length];
+        _ = checked(batchSize * InputSize);
+        var targetCount = checked(batchSize * OutputSize);
+        CuInit.EnsureInit();
+        cuDeviceGet(out var device, deviceOrdinal).Ok();
+        var binary = Compile(_plan.Source(), device.GetArchitecture());
+        cuCtxCreate_v2(out _context, CUctx_flags.CU_CTX_SCHED_AUTO, device).Ok();
+        try
+        {
+            cuStreamCreate(out _stream, 0).Ok();
+            cuModuleLoadData(out _module, binary).Ok();
+            _parameters = Allocate(ParameterCount);
+            _gradients = Allocate(ParameterCount);
+            _optimizerState = Allocate(OptimizerStateSize);
+            _stats = Allocate(checked(2 * _plan.StatCount));
+            _control = Allocate(checked(ControlSize + 2 * targetCount));
+            _targets = Offset(_control, ControlSize);
+            _mask = Offset(_targets, targetCount);
+            _metrics = Allocate(checked(2 * batchSize));
+            cuMemAllocHost(out _hostLabels, Bytes(checked(ControlSize + 2 * targetCount))).Ok();
+            cuMemAllocHost(out _hostResult, Bytes(Math.Max(targetCount, 2 * batchSize))).Ok();
+            Initialize(new Random(seed));
+            cuCtxPopCurrent(out _).Ok();
+        }
+        catch
+        {
+            cuCtxDestroy(_context).Ok();
+            throw;
+        }
+    }
+
+    public int InputSize => _plan.Layers[0].Elements;
+    public int OutputSize => _plan.Layers[^1].Elements;
+    /// <summary>Maximum samples per update. A final partial batch uses its exact size.</summary>
+    public int BatchSizeLimit => _capacity;
+    public int ParameterCount => _plan.ParameterCount;
+    /// <summary>The immutable update rule. Its state is private to this trainer.</summary>
+    public Optimizer Optimizer => _plan.Optimizer;
+    int OptimizerStateSize => checked(ParameterCount * Optimizer.StateBuffers);
+    public int Updates { get; private set; }
+    /// <summary>Seed for initialization, dropout and image training. Restored with the optimizer state.</summary>
+    public int Seed { get; private set; }
+    internal int GraphCount => _graphs.Count;
+    internal int FusedBlocks => _plan.Steps.Count(s => s.Fused);
+
+    static byte[] Compile(string source, int arch)
+    {
+        nvrtcCreateProgram(out var program, source, "vision.cu", 0, [], []).Ok();
+        try
+        {
+            string[] options = [$"--gpu-architecture=sm_{arch}", "--std=c++17"];
+            if (nvrtcCompileProgram(program, options.Length, options).IsError())
+            {
+                throw new InvalidOperationException(nvrtcGetProgramLogString(program));
+            }
+            return nvrtcGetCUBIN(program);
+        }
+        finally
+        {
+            nvrtcDestroyProgram(ref program).Ok();
+        }
+    }
+
+    void Initialize(Random random)
+    {
+        var parameters = new float[ParameterCount];
+        var stats = new float[2 * _plan.StatCount];
+        var (slots, sizes) = _plan.GradientLayout();
+        var adjoints = Array.ConvertAll(sizes, size => Allocate(checked(_capacity * size)));
+        for (var i = 0; i < _args.Length; ++i)
+        {
+            var step = _plan.Steps[i];
+            var l = step.Layer;
+            var count = checked(_capacity * step.Output.Elements);
+            ref var a = ref _args[i];
+            a.Y = Allocate(count);
+            a.DY = adjoints[slots[i]];
+            if (i == 0)
+            {
+                continue;
+            }
+            a.X = _args[step.Source].Y;
+            a.DX = _args[step.Source].DY;
+            if (step.Skip >= 0)
+            {
+                a.Skip = _args[step.Skip].Y;
+                a.DSkip = _args[step.Skip].DY;
+            }
+            a.Control = _control;
+            a.Salt = Array.IndexOf(_plan.Layers, l);
+            a.Rate = l.Rate;
+            a.P = Offset(_parameters, step.ParameterOffset);
+            a.DP = Offset(_gradients, step.ParameterOffset);
+            if (step.Fused || l.Op == Operation.MaxPool)
+            {
+                a.Aux = Allocate(step.Fused ? (count - 1) / sizeof(float) + 1 : count);
+            }
+            var weights = parameters.AsSpan(step.ParameterOffset, l.WeightCount);
+            if (l.Op == Operation.BatchNorm)
+            {
+                weights.Fill(1f);
+                a.Aux = Offset(_stats, 2 * step.StatOffset);
+                stats.AsSpan(2 * step.StatOffset + l.Channels, l.Channels).Fill(1f);
+            }
+            else if (l.WeightCount != 0)
+            {
+                var scale = MathF.Sqrt(6f / l.FanIn);
+                foreach (ref var weight in weights)
+                {
+                    weight = (2 * random.NextSingle() - 1) * scale;
+                }
+            }
+        }
+        Upload(_parameters, parameters);
+        Upload(_stats, stats);
+        if (OptimizerStateSize != 0)
+        {
+            cuMemsetD8_v2(_optimizerState, 0, Bytes(OptimizerStateSize)).Ok();
+        }
+    }
+
+    /// <summary>Runs forward, loss, reverse differentiation and one optimizer step.</summary>
+    public VisionMetrics Train(VisionBatch batch, float learningRate, float weightDecay = 0)
+    {
+        if (!(learningRate > 0 && float.IsFinite(learningRate)) || weightDecay < 0 || !float.IsFinite(weightDecay))
+        {
+            throw new ArgumentException("Expected a positive finite rate and nonnegative finite weight decay.");
+        }
+        return Run(batch, Mode.Train, learningRate, weightDecay);
+    }
+
+    /// <summary>Scores a batch with dropout disabled and frozen normalization statistics.</summary>
+    public VisionMetrics Evaluate(VisionBatch batch) => Run(batch, Mode.Evaluate, 0, 0);
+
+    /// <summary>Predicts probabilities for classification or raw values for regression.</summary>
+    public void Predict(ReadOnlySpan<float> images, Span<float> output)
+    {
+        var n = BatchSize(images);
+        if (output.Length != n * OutputSize)
+        {
+            throw new ArgumentException("Expected one output vector per image.", nameof(output));
+        }
+        images.CopyTo(FloatInput(images.Length));
+        Replay(Mode.Predict, n);
+        CopyPredictions(n, output);
+    }
+
+    void CopyPredictions(int n, Span<float> output)
+    {
+        Host(_hostResult, output.Length).CopyTo(output);
+        if (_plan.Loss == VisionLoss.CrossEntropy)
+        {
+            for (var i = 0; i < n; ++i)
+            {
+                var row = output.Slice(i * OutputSize, OutputSize);
+                var max = row[0];
+                foreach (var x in row)
+                {
+                    max = Math.Max(max, x);
+                }
+                float total = 0;
+                foreach (ref var x in row)
+                {
+                    x = MathF.Exp(x - max);
+                    total += x;
+                }
+                foreach (ref var x in row)
+                {
+                    x /= total;
+                }
+            }
+        }
+    }
+
+    int BatchSize(ReadOnlySpan<float> images)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (images.IsEmpty || images.Length % InputSize != 0 || images.Length / InputSize > _capacity)
+        {
+            throw new ArgumentException($"Expected 1 to {_capacity} images of {InputSize} values.", nameof(images));
+        }
+        return images.Length / InputSize;
+    }
+
+    VisionMetrics Run(VisionBatch batch, Mode mode, float rate, float decay)
+    {
+        var n = BatchSize(batch.Images.Span);
+        var labels = Host(_hostLabels, ControlSize + 2 * _capacity * OutputSize);
+        var step = checked(Updates + 1);
+        var control = Schedule(step, rate, decay);
+        MemoryMarshal.Write(MemoryMarshal.AsBytes(labels), in control);
+        var targets = labels.Slice(ControlSize, _capacity * OutputSize);
+        var masks = labels[(ControlSize + targets.Length)..];
+        var input = FloatInput(batch.Images.Length);
+        if (batch.Targets.Length != n * OutputSize || (!batch.Mask.IsEmpty && batch.Mask.Length != batch.Targets.Length))
+        {
+            throw new ArgumentException("Expected one target and optional mask vector per image.", nameof(batch));
+        }
+        var used = 0;
+        var classify = _plan.Loss == VisionLoss.CrossEntropy;
+        for (var i = 0; i < n; ++i)
+        {
+            var row = batch.Targets.Span.Slice(i * OutputSize, OutputSize);
+            var mask = batch.Mask.IsEmpty ? default : batch.Mask.Span.Slice(i * OutputSize, OutputSize);
+            var dest = used * OutputSize;
+            double total = 0;
+            for (var j = 0; j < OutputSize; ++j)
+            {
+                var weight = mask.IsEmpty ? 1f : mask[j];
+                if (!float.IsFinite(weight) || weight < 0 ||
+                    (weight > 0 && (!float.IsFinite(row[j]) || (classify && row[j] < 0))))
+                {
+                    throw new ArgumentException("Invalid target or mask value.", nameof(batch));
+                }
+                masks[dest + j] = weight;
+                targets[dest + j] = weight == 0 ? 0 : classify ? row[j] * weight : row[j];
+                total += classify ? targets[dest + j] : weight;
+            }
+            if (total == 0 && !mask.IsEmpty)
+            {
+                continue;
+            }
+            if (total == 0 || total > float.MaxValue)
+            {
+                throw new ArgumentException("Expected a finite, positive target weight.", nameof(batch));
+            }
+            if (classify && total != 1)
+            {
+                foreach (ref var value in targets.Slice(dest, OutputSize))
+                {
+                    value /= (float)total;
+                }
+            }
+            if (!mask.IsEmpty)
+            {
+                batch.Images.Span.Slice(i * InputSize, InputSize).CopyTo(input[(used * InputSize)..]);
+            }
+            used++;
+        }
+        if (used == 0)
+        {
+            return default;
+        }
+        if (batch.Mask.IsEmpty)
+        {
+            batch.Images.Span.CopyTo(input);
+        }
+        Replay(mode, used);
+        var metrics = Host(_hostResult, 2 * used);
+        double loss = 0, error = 0;
+        for (var i = 0; i < used; ++i)
+        {
+            loss += metrics[2 * i];
+            error += metrics[2 * i + 1];
+        }
+        if (!double.IsFinite(loss) || !double.IsFinite(error))
+        {
+            throw new ArithmeticException("Non-finite network result. Restore a checkpoint before continuing.");
+        }
+        if (mode == Mode.Train)
+        {
+            Updates = step;
+        }
+        return new(used, loss / used, error / used);
+    }
+
+    /// <summary>Trains from fresh epoch streams, selecting and restoring the lowest validation loss.</summary>
+    /// <remarks>Epochs are one-based. The schedule receives epoch and completed optimizer steps.</remarks>
+    public VisionEpoch Fit(int epochs, Func<int, IEnumerable<VisionBatch>> train,
+        Func<IEnumerable<VisionBatch>> validate, Func<int, int, float> learningRate,
+        float weightDecay = 0, Action<VisionEpoch>? progress = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(epochs);
+        ArgumentNullException.ThrowIfNull(train);
+        ArgumentNullException.ThrowIfNull(validate);
+        ArgumentNullException.ThrowIfNull(learningRate);
+        return FitCore(epochs, epoch => Measure(train(epoch), epoch), () => Measure(validate(), 0),
+            progress, cancellationToken);
+
+        VisionMetrics Measure(IEnumerable<VisionBatch> batches, int epoch)
+        {
+            var samples = 0;
+            double loss = 0, error = 0;
+            foreach (var batch in batches)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var m = epoch == 0 ? Evaluate(batch) : Train(batch, learningRate(epoch, Updates), weightDecay);
+                samples = checked(samples + m.Samples);
+                loss += m.Samples * m.Loss;
+                error += m.Samples * m.Error;
+            }
+            if (samples == 0)
+            {
+                throw new InvalidOperationException("An epoch must contain labeled images.");
+            }
+            return new(samples, loss / samples, error / samples);
+        }
+    }
+
+    internal VisionEpoch FitCore(int epochs, Func<int, VisionMetrics> train, Func<VisionMetrics>? validate,
+        Action<VisionEpoch>? progress, CancellationToken cancellationToken, int? patience = null)
+    {
+        float[]? checkpoint = null;
+        int bestUpdates = 0, bestSeed = 0;
+        VisionEpoch selected = default;
+        for (var i = 0; i < epochs; ++i)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var training = train(i + 1);
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = new VisionEpoch(i + 1, training, validate?.Invoke() ?? default);
+            if (validate == null)
+            {
+                selected = result;
+            }
+            else if (i == 0 || result.Validation.Loss < selected.Validation.Loss)
+            {
+                selected = result;
+                checkpoint ??= new float[StateSize];
+                DownloadState(checkpoint);
+                bestUpdates = Updates;
+                bestSeed = Seed;
+            }
+            progress?.Invoke(result);
+            if (result.Epoch - selected.Epoch >= patience)
+            {
+                break;
+            }
+        }
+        if (checkpoint != null)
+        {
+            RestoreState(checkpoint, bestUpdates, bestSeed);
+        }
+        return selected;
+    }
+
+    Control Schedule(int step, float rate, float decay)
+    {
+        if (rate == 0)
+        {
+            return default;
+        }
+        var (first, second) = Optimizer.Corrections(step);
+        return new(rate, decay, first, second, unchecked(Seed + step));
+    }
+
+    Span<float> FloatInput(int length)
+    {
+        if (_hostImages == IntPtr.Zero)
+        {
+            cuCtxPushCurrent(_context).Ok();
+            try
+            {
+                cuMemAllocHost(out _hostImages, Bytes(_capacity * InputSize)).Ok();
+            }
+            finally
+            {
+                cuCtxPopCurrent(out _).Ok();
+            }
+        }
+        return Host(_hostImages, length);
+    }
+
+    static readonly int ControlSize = Unsafe.SizeOf<Control>() / sizeof(float);
+    static nuint Bytes(int count) => (nuint)count * sizeof(float);
+    static CUdeviceptr Offset(CUdeviceptr ptr, int start) => new(ptr.Value + (nint)Bytes(start));
+    static unsafe Span<float> Host(IntPtr ptr, int count) => new((void*)ptr, count);
+
+    static CUdeviceptr Allocate(int count)
+    {
+        if (count == 0)
+        {
+            return default;
+        }
+        cuMemAlloc_v2(out var ptr, Bytes(count)).Ok();
+        return ptr;
+    }
+
+    static unsafe void Upload(CUdeviceptr ptr, ReadOnlySpan<float> data)
+    {
+        if (!data.IsEmpty)
+        {
+            fixed (float* p = data)
+            {
+                cuMemcpyHtoD_v2(ptr, (IntPtr)p, Bytes(data.Length)).Ok();
+            }
+        }
+    }
+
+    /// <summary>Releases captured graphs, page-locked buffers and the private CUDA context.</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        cuCtxPushCurrent(_context).Ok();
+        try
+        {
+            foreach (var graph in _graphs.Values)
+            {
+                cuGraphExecDestroy(graph).Ok();
+            }
+            if (_hostImages != IntPtr.Zero)
+            {
+                cuMemFreeHost(_hostImages).Ok();
+            }
+            cuMemFreeHost(_hostLabels).Ok();
+            cuMemFreeHost(_hostResult).Ok();
+            foreach (var slot in _slots)
+            {
+                cuMemFreeHost(slot.Host).Ok();
+                cuMemFreeHost(slot.Result).Ok();
+            }
+        }
+        finally
+        {
+            cuCtxDestroy(_context).Ok();
+        }
+    }
+}

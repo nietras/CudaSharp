@@ -1,0 +1,183 @@
+﻿using System;
+using static CudaSharp.Vision.VisionLayer;
+using static CudaSharp.nvcuda;
+
+namespace CudaSharp.Vision;
+
+public sealed partial class VisionTrainer
+{
+    void Replay(Mode mode, int n)
+    {
+        cuCtxPushCurrent(_context).Ok();
+        try
+        {
+            var graph = Graph(mode, n, default, -1);
+            cuGraphLaunch(graph, _stream).Ok();
+            cuStreamSynchronize(_stream).Ok();
+        }
+        finally
+        {
+            cuCtxPopCurrent(out _).Ok();
+        }
+    }
+
+    CUgraphExec Graph(Mode mode, int n, ImageFormat format, int slot)
+    {
+        var key = (mode, n, format, slot);
+        if (_graphs.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+        cuStreamBeginCapture(_stream, CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).Ok();
+        try
+        {
+            Record(mode, n, format, slot);
+        }
+        catch
+        {
+            if (cuStreamEndCapture(_stream, out var aborted).IsOk() && aborted != default)
+            {
+                cuGraphDestroy(aborted).Ok();
+            }
+            throw;
+        }
+        cuStreamEndCapture(_stream, out var graph).Ok();
+        try
+        {
+            cuGraphInstantiate(out var exec, graph, out _, [], 0).Ok();
+            _graphs.Add(key, exec);
+            return exec;
+        }
+        finally
+        {
+            cuGraphDestroy(graph).Ok();
+        }
+    }
+
+    void Record(Mode mode, int n, ImageFormat format, int slot)
+    {
+        var train = mode == Mode.Train;
+        var classifier = train && _plan.FuseClassifier;
+        CUdeviceptr sparse = default;
+        var result = _hostResult;
+        if (slot >= 0)
+        {
+            var buffer = _slots[slot];
+            var decode = new Args
+            {
+                N = n,
+                Count = n * InputSize,
+                X = buffer.Device,
+                Y = _args[0].Y,
+                Salt = (int)format
+            };
+            if (mode == Mode.Predict)
+            {
+                var bytes = n * ImageDataset.EncodedSize(format, InputSize);
+                cuMemcpyHtoDAsync_v2(buffer.Device, buffer.Host, (nuint)bytes, _stream).Ok();
+            }
+            else
+            {
+                // The transfer stream uploaded [control | labels | optional transforms | pixels].
+                sparse = Offset(buffer.Device, ControlSize);
+                result = buffer.Result;
+                decode.X = Offset(sparse, n);
+                decode.Control = buffer.Device;
+                decode.P = _control;
+            }
+            Launch("decode", Blocks(decode.Count), decode);
+        }
+        else
+        {
+            cuMemcpyHtoDAsync_v2(_args[0].Y, _hostImages, Bytes(n * InputSize), _stream).Ok();
+            if (mode != Mode.Predict)
+            {
+                var labelCount = (_plan.Loss == VisionLoss.CrossEntropy ? 0 : _capacity * OutputSize) + n * OutputSize;
+                cuMemcpyHtoDAsync_v2(_control, _hostLabels, Bytes(ControlSize + labelCount), _stream).Ok();
+            }
+        }
+        for (var i = 0; i < _args.Length; ++i)
+        {
+            var step = _plan.Steps[i];
+            ref var a = ref _args[i];
+            a.Training = train ? 1 : 0;
+            a.Count = n * step.Output.Elements;
+            a.N = n;
+            if (i == 0)
+            {
+                continue;
+            }
+            if (classifier && i == _args.Length - 1)
+            {
+                var head = a;
+                head.Aux = _targets;
+                head.Skip = sparse;
+                head.DSkip = _metrics;
+                Launch("classifier", n, head);
+                continue;
+            }
+            var blocks = step.Layer.Op switch
+            {
+                Operation.BatchNorm => step.Layer.Channels,
+                Operation.Dense => Blocks(a.Count, 8),
+                _ => Blocks(a.Count)
+            };
+            Launch($"f{i}", blocks, a);
+        }
+        var output = _args[^1];
+        if (mode == Mode.Predict)
+        {
+            cuMemcpyDtoHAsync_v2(_hostResult, output.Y, Bytes(output.Count), _stream).Ok();
+            return;
+        }
+        if (!classifier)
+        {
+            var blocks = slot >= 0 && OutputSize > 32 ? Blocks(n, 8) : Blocks(n);
+            Launch("objective", blocks, new Args
+            {
+                N = n,
+                X = _targets,
+                Y = output.Y,
+                DY = output.DY,
+                P = _metrics,
+                Aux = _mask,
+                Skip = sparse
+            });
+        }
+        if (train)
+        {
+            for (var i = _args.Length - 1; i > 0; --i)
+            {
+                var step = _plan.Steps[i];
+                var l = step.Layer;
+                var headHandled = classifier && i == _args.Length - 1;
+                if (!headHandled && (step.Source != 0 || l.Op is Operation.BatchNorm or Operation.Add))
+                {
+                    var blocks = l.Op == Operation.BatchNorm ? l.Channels : Blocks(_args[step.Source].Count / step.InputTile);
+                    Launch($"b{i}", blocks, _args[i]);
+                }
+                if (l.Op is Operation.Conv or Operation.Dense)
+                {
+                    var blocks = l.Op == Operation.Conv ? step.WeightBlocks : Blocks(l.ParameterCount);
+                    Launch($"w{i}", blocks, _args[i]);
+                }
+            }
+            Launch("update", Blocks(ParameterCount), new Args
+            {
+                Count = ParameterCount,
+                Control = _control,
+                P = _parameters,
+                DP = _gradients,
+                Aux = _optimizerState
+            });
+        }
+        cuMemcpyDtoHAsync_v2(result, _metrics, Bytes(2 * n), _stream).Ok();
+
+        static int Blocks(int count, int width = 256) => 1 + (count - 1) / width;
+        void Launch(string name, int blocks, Args args)
+        {
+            cuModuleGetFunction(out var kernel, _module, name).Ok();
+            cuLaunchKernel(kernel, (uint)blocks, 1, 1, 256, 1, 1, 0, _stream, args).Ok();
+        }
+    }
+}

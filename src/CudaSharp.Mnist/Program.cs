@@ -22,10 +22,17 @@ public partial class Program
 
     public static async Task Main(string[] args)
     {
+        if (args.Contains("--train") || args.Contains("--fashion") || args.Contains("--dataset") ||
+            args.Contains("--network") || args.Contains("--best") || args.Contains("--patience") ||
+            args.Contains("--optimizer") || args.Contains("--deterministic") || args.Contains("--augment") ||
+            args.Contains("--weight-decay") || args.Contains("--momentum") || args.Contains("--seed") || args.Contains("--help"))
+        {
+            await TrainVision(args);
+            return;
+        }
         Console.WriteLine("CudaSharp Ultra-Fast MNIST CNN Training Simulator");
 
         var dataDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mnist_data");
-        if (!Directory.Exists(dataDir)) { Directory.CreateDirectory(dataDir); }
         await EnsureDatasetFiles(dataDir);
 
         var version = "V1";

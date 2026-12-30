@@ -35,11 +35,14 @@
   </Folder>
   <Project Path="src/CudaSharp.Benchmarks/CudaSharp.Benchmarks.csproj" />
   <Project Path="src/CudaSharp.ComparisonBenchmarks/CudaSharp.ComparisonBenchmarks.csproj" />
+  <Project Path="src/CudaSharp.Mnist.Test/CudaSharp.Mnist.Test.csproj" />
   <Project Path="src/CudaSharp.Mnist/CudaSharp.Mnist.csproj" />
   <Project Path="src/CudaSharp.Test/CudaSharp.Test.csproj" />
   <Project Path="src/CudaSharp.Tester/CudaSharp.Tester.csproj" />
   <Project Path="src/CudaSharp.TileGym/CudaSharp.TileGym.csproj" />
   <Project Path="src/CudaSharp.TileGym.Test/CudaSharp.TileGym.Test.csproj" />
+  <Project Path="src/CudaSharp.Vision/CudaSharp.Vision.csproj" />
+  <Project Path="src/CudaSharp.Vision.Test/CudaSharp.Vision.Test.csproj" />
   <Project Path="src/CudaSharp.XyzTest/CudaSharp.XyzTest.csproj" />
   <Project Path="src/CudaSharp/CudaSharp.csproj" />
 </Solution>

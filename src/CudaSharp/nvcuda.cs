@@ -993,11 +993,23 @@ public static partial class nvcuda
         CUdeviceptr dstDevice, IntPtr srcHost,
         nuint bytesize, CUstream hStream);
 
+    /// <summary>Queues a host-to-device copy using the version 2 ABI.</summary>
+    /// <seealso href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html"/>
+    [LibraryImport(LibName)]
+    public static partial CUresult cuMemcpyHtoDAsync_v2(
+        CUdeviceptr dstDevice, IntPtr srcHost, nuint bytesize, CUstream hStream);
+
     /// <summary>Asynchronously copies memory from device to host.</summary>
     [LibraryImport(LibName)]
     public static partial CUresult cuMemcpyDtoHAsync(
         IntPtr dstHost, CUdeviceptr srcDevice,
         nuint bytesize, CUstream hStream);
+
+    /// <summary>Queues a device-to-host copy using the version 2 ABI.</summary>
+    /// <seealso href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html"/>
+    [LibraryImport(LibName)]
+    public static partial CUresult cuMemcpyDtoHAsync_v2(
+        IntPtr dstHost, CUdeviceptr srcDevice, nuint bytesize, CUstream hStream);
 
     /// <summary>Asynchronously copies memory between device allocations.</summary>
     [LibraryImport(LibName)]

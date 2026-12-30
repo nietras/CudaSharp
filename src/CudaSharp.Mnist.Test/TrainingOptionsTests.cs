@@ -1,0 +1,78 @@
+﻿using System;
+using CudaSharp.Vision;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CudaSharp.Mnist.Test;
+
+/// <summary>Checks training policies before any download or device initialization.</summary>
+[TestClass]
+public sealed class TrainingOptionsTests
+{
+    /// <summary>Model selection must not consume a benchmark's test labels.</summary>
+    [TestMethod]
+    [DataRow("mnist")]
+    [DataRow("fashion")]
+    [DataRow("cifar10")]
+    [DataRow("cifar100")]
+    public void BestRequiresHoldout(string dataset)
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--dataset", dataset, "--best"]));
+        var options = TrainingOptions.Parse(["--best", "--validation-size", "5000", "--dataset", dataset]);
+        Assert.IsTrue(options.Best);
+        Assert.AreEqual(5000, options.ValidationSize);
+    }
+
+    /// <summary>Standard dataset spellings select the same fast presets as their compact aliases.</summary>
+    [TestMethod]
+    [DataRow("cifar-10", "cifar10", "airbench")]
+    [DataRow("cifar-100", "cifar100", "resnet")]
+    [DataRow("imagenet-100", "imagenet100", "mobile")]
+    [DataRow("imagenet-1000", "imagenet1000", "mobile")]
+    public void ResolvesDatasetPresetsAndDeterminism(string name, string alias, string network)
+    {
+        var options = TrainingOptions.Parse(["--dataset", name, "--data-dir", "data", "--deterministic"]);
+        var other = TrainingOptions.Parse(["--dataset", alias, "--data-dir", "data"]);
+        Assert.AreEqual(other.Dataset, options.Dataset);
+        Assert.AreEqual(network, options.Model.Name);
+        Assert.AreEqual(other.Fit, options.Fit);
+        Assert.AreEqual(other.Seed, options.Seed);
+    }
+
+    /// <summary>Parses optimizer-specific options independently of argument order and rejects invalid combinations.</summary>
+    [TestMethod]
+    public void ConfiguresOptimizerAndDecay()
+    {
+        var options = TrainingOptions.Parse(["--momentum", "0.8", "--optimizer", "nesterov", "--weight-decay", "0.01"]);
+        Assert.IsTrue(options.Optimizer is Sgd { Momentum: 0.8f, Nesterov: true });
+        Assert.AreEqual(0.01f, options.Fit.WeightDecay);
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--momentum", "0.5"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--optimizer", "nesterov", "--momentum", "0"]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--weight-decay", "-1"]));
+    }
+
+    /// <summary>Early stopping cannot implicitly use a test split for selection.</summary>
+    [TestMethod]
+    public void PatienceRequiresValidationAndEnablesSelection()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--patience", "2"]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            TrainingOptions.Parse(["--validation-size", "5000", "--patience", "0"]));
+        var options = TrainingOptions.Parse(["--patience", "2", "--epochs", "12", "--validation-size", "5000"]);
+        Assert.IsTrue(options.Best);
+        Assert.AreEqual(2, options.Fit.Patience);
+        Assert.AreEqual(12, options.Fit.Epochs);
+    }
+
+    /// <summary>Explicit network or layout overrides cannot bypass dataset validation.</summary>
+    [TestMethod]
+    public void RejectsIncompatibleOptions()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--dataset", "mnist", "--augment"]));
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            TrainingOptions.Parse(["--dataset", "imagenet-100", "--data-dir", "data", "--augment"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--network", "compact", "--dataset", "other"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--bit1", "--dataset", "cifar10"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--dataset", "imagenet"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--fashion", "--network", "airbench"]));
+    }
+}

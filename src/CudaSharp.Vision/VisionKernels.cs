@@ -1,0 +1,446 @@
+﻿namespace CudaSharp.Vision;
+
+static class VisionKernels
+{
+    public const string Source = """
+        struct Control {
+            float rate, decay, correction1, correction2;
+            unsigned seed;
+            int augment;
+        };
+        struct Args {
+            const float *x;
+            float *y, *dx, *dy, *p, *dp, *aux, *skip, *dskip;
+            const Control *control;
+            int n, count;
+            float rate;
+            unsigned salt;
+            int training;
+        };
+
+        __device__ int index() { return blockIdx.x * blockDim.x + threadIdx.x; }
+        template<bool Add> __device__ void put(float *dst, int i, float value) {
+            if (Add) dst[i] += value;
+            else dst[i] = value;
+        }
+        __device__ float warpSum(float x) {
+            for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffff, x, d);
+            return x;
+        }
+        // All reductions use 256-thread blocks.
+        __device__ float sum(float x) {
+            __shared__ float partial[8];
+            int t = threadIdx.x;
+            x = warpSum(x);
+            __syncthreads();
+            if (!(t & 31)) partial[t >> 5] = x;
+            __syncthreads();
+            int lane = t & 31;
+            x = warpSum(lane < 8 ? partial[lane] : 0.f);
+            return __shfl_sync(0xffffffff, x, 0);
+        }
+
+        template<int C, int H, int W, int O, int Y, int X, int K, int S, int P, int G,
+                 bool Bias, int Pool, bool Relu, bool Add, int Tile>
+        struct Conv {
+            static constexpr int IC = C/G, OC = O/G, F = IC*K*K, A = X*Y;
+            static __device__ float pixel(Args a, int nc, int y, int x) {
+                if constexpr (!P) return a.x[(nc*H+y)*W+x];
+                // Keep the load address in the plane even for predicated border taps.
+                int row = min(max(y, 0), H-1), col = min(max(x, 0), W-1);
+                float value = a.x[(nc*H+row)*W+col];
+                return row == y && col == x ? value : 0.f;
+            }
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                int o = i/A%O, nc = i/(A*O)*C + o/OC*IC;
+                int y = i/X%Y*Pool*S-P, x = i%X*Pool*S-P;
+                float v[Pool*Pool];
+                #pragma unroll
+                for (int r = 0; r < Pool*Pool; ++r) v[r] = Bias ? a.p[O*F+o] : 0.f;
+                #pragma unroll 1
+                for (int c = 0; c < IC; ++c) {
+                    #pragma unroll
+                    for (int k = 0; k < K*K; ++k) {
+                        float w = a.p[o*F+c*K*K+k];
+                        #pragma unroll
+                        for (int r = 0; r < Pool*Pool; ++r)
+                            v[r] += w * pixel(a, nc+c, y+k/K+r/Pool*S, x+k%K+r%Pool*S);
+                    }
+                }
+                if (Pool == 1) { a.y[i] = v[0]; return; }
+                float best = Relu ? 0.f : v[0];
+                int arg = Relu ? -1 : 0;
+                #pragma unroll
+                for (int r = 0; r < Pool*Pool; ++r) {
+                    if (v[r] > best) { best = v[r]; arg = r; }
+                }
+                a.y[i] = best;
+                if (a.training) ((signed char*)a.aux)[i] = arg;
+            }
+            // Gather rather than scatter: overlapping receptive fields never race.
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i >= a.n*(C/Tile)*H*W) return;
+                int c = i/(H*W)%(C/Tile)*Tile, n = i/((C/Tile)*H*W);
+                int y = i/W%H+P, x = i%W+P;
+                float dx[Tile] = {};
+                #pragma unroll
+                for (int k = 0; k < K*K; ++k) {
+                    int yy = y-k/K, xx = x-k%K;
+                    if ((unsigned)yy >= Y*Pool*S || (unsigned)xx >= X*Pool*S || yy%S || xx%S) continue;
+                    int pos = yy/(S*Pool)*X + xx/(S*Pool);
+                    int r = yy/S%Pool*Pool + xx/S%Pool;
+                    #pragma unroll 4
+                    for (int b = 0; b < OC; ++b) {
+                        int o = c/IC*OC+b, j = (n*O+o)*A+pos;
+                        float g = (Pool == 1 || ((signed char*)a.aux)[j] == r) ? a.dy[j] : 0.f;
+                        #pragma unroll
+                        for (int t = 0; t < Tile; ++t)
+                            dx[t] += g * a.p[o*F+(c%IC+t)*K*K+k];
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < Tile; ++t)
+                    put<Add>(a.dx, (n*C+c+t)*H*W+i%(H*W), dx[t]);
+            }
+            static __device__ void weights(Args a) {
+                // One block reuses the output gradient and pooling decision for adjacent input channels.
+                constexpr int tiles = F*O/Tile;
+                int b = blockIdx.x, k = b%(K*K);
+                if (Bias && b >= tiles) {
+                    int o = b-tiles;
+                    float db = 0.f;
+                    for (int j = threadIdx.x; j < a.n*A; j += 256) {
+                        int i = (j/A*O+o)*A+j%A;
+                        if (Pool == 1 || ((signed char*)a.aux)[i] >= 0) db += a.dy[i];
+                    }
+                    db = sum(db);
+                    if (!threadIdx.x) a.dp[F*O+o] = db;
+                    return;
+                }
+                int w = b/(K*K)*Tile*K*K+k, o = w/F, c = o/OC*IC+w%F/(K*K);
+                float dw[Tile] = {};
+                #pragma unroll 2
+                for (int j = threadIdx.x; j < a.n*A; j += 256) {
+                    int n = j/A, i = (n*O+o)*A+j%A;
+                    int r = Pool == 1 ? 0 : ((signed char*)a.aux)[i];
+                    if (r < 0) continue;
+                    int y = (j/X%Y*Pool+r/Pool)*S+k/K-P;
+                    int x = (j%X*Pool+r%Pool)*S+k%K-P;
+                    float g = a.dy[i];
+                    #pragma unroll
+                    for (int t = 0; t < Tile; ++t)
+                        dw[t] += g * pixel(a, n*C+c+t, y, x);
+                }
+                __shared__ float partial[Tile][8];
+                int warp = threadIdx.x/32, lane = threadIdx.x%32;
+                #pragma unroll
+                for (int t = 0; t < Tile; ++t) {
+                    float v = warpSum(dw[t]);
+                    if (!lane) partial[t][warp] = v;
+                }
+                __syncthreads();
+                if (warp < Tile) {
+                    float v = warpSum(lane < 8 ? partial[warp][lane] : 0.f);
+                    if (!lane) a.dp[w+warp*K*K] = v;
+                }
+            }
+        };
+
+        template<int I, int O, bool Bias, bool Add> struct Dense {
+            // One block owns the sample through projection, softmax, loss and the input adjoint.
+            static __device__ void classifier(Args a) {
+                __shared__ float logits[32], grad[32];
+                int n = blockIdx.x, t = threadIdx.x, lane = t%32;
+                for (int o = t/32; o < O; o += 8) {
+                    float v = 0.f;
+                    for (int j = lane; j < I; j += 32) v += a.x[n*I+j] * a.p[o*I+j];
+                    v = warpSum(v);
+                    if (!lane) logits[o] = v + (Bias ? a.p[I*O+o] : 0.f);
+                }
+                __syncthreads();
+                if (t < 32) {
+                    int label = a.skip ? ((int*)a.skip)[n] : 0, prediction = 0;
+                    float peak = logits[0];
+                    #pragma unroll
+                    for (int j = 1; j < O; ++j) {
+                        if (logits[j] > peak) { peak = logits[j]; prediction = j; }
+                        if (!a.skip && a.aux[n*O+j] > a.aux[n*O+label]) label = j;
+                    }
+                    float z = t < O ? logits[t]-peak : 0.f;
+                    float e = t < O ? expf(z) : 0.f;
+                    float denom = warpSum(e);
+                    denom = __shfl_sync(0xffffffff, denom, 0);
+                    float target = a.skip ? float(t == label) : (t < O ? a.aux[n*O+t] : 0.f);
+                    float loss = warpSum(target*(logf(denom)-z));
+                    if (!t) { a.dskip[2*n] = loss; a.dskip[2*n+1] = prediction != label; }
+                    if (t < O) a.dy[n*O+t] = grad[t] = (e/denom-target)/a.n;
+                }
+                __syncthreads();
+                for (int j = t; j < I; j += 256) {
+                    float dx = 0.f;
+                    #pragma unroll
+                    for (int o = 0; o < O; ++o) dx += grad[o] * a.p[o*I+j];
+                    put<Add>(a.dx, n*I+j, dx);
+                }
+            }
+            static __device__ void forward(Args a) {
+                int i = blockIdx.x*8 + threadIdx.x/32, lane = threadIdx.x%32;
+                if (i >= a.count) return;
+                float v = 0.f;
+                for (int j = lane; j < I; j += 32) v += a.x[i/O*I+j] * a.p[i%O*I+j];
+                v = warpSum(v);
+                if (!lane) a.y[i] = v + (Bias ? a.p[I*O+i%O] : 0.f);
+            }
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i >= a.n*I) return;
+                float dx = 0.f;
+                for (int o = 0; o < O; ++o) dx += a.dy[i/I*O+o] * a.p[o*I+i%I];
+                put<Add>(a.dx, i, dx);
+            }
+            static __device__ void weights(Args a) {
+                int i = index();
+                if (i >= I*O+Bias*O) return;
+                bool bias = i >= I*O;
+                int o = bias ? i-I*O : i/I;
+                float dw = 0.f;
+                #pragma unroll 4
+                for (int n = 0; n < a.n; ++n)
+                    dw += a.dy[n*O+o] * (bias ? 1.f : a.x[n*I+i%I]);
+                a.dp[i] = dw;
+            }
+        };
+
+        template<int H, int W, int KH, int KW, bool Max, bool Add> struct Pool {
+            static constexpr int Y = H/KH, X = W/KW;
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                int base = (i/(Y*X)*H+i/X%Y*KH)*W+i%X*KW, arg = base;
+                float v = Max ? a.x[base] : 0.f;
+                for (int k = 0; k < KH*KW; ++k) {
+                    int j = base+k/KW*W+k%KW;
+                    if (!Max) v += a.x[j];
+                    else if (a.x[j] > v) { v = a.x[j]; arg = j; }
+                }
+                if (Max && a.training) ((int*)a.aux)[i] = arg;
+                a.y[i] = Max ? v : v/(KH*KW);
+            }
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i >= a.count/(X*Y)*(H*W)) return;
+                int y = i/W%H/KH, x = i%W/KW;
+                int j = (i/(H*W)*Y+y)*X+x;
+                float dx = 0.f;
+                if (y < Y && x < X)
+                    dx = Max ? (((int*)a.aux)[j] == i ? a.dy[j] : 0.f) : a.dy[j]/(KH*KW);
+                put<Add>(a.dx, i, dx);
+            }
+        };
+
+        enum Op { ReLU, Swish, Sigmoid, Dropout, Add };
+        template<Op Kind, bool Acc, bool AccSkip> struct Point {
+            // Counter-based mask: backward recomputes the same decision without another tensor.
+            static __device__ float mask(Args a, unsigned i) {
+                if (!a.training) return 1.f;
+                unsigned x = i + a.control->seed * 0x9e3779b9u + a.salt * 0x85ebca6bu;
+                x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+                return (x >> 8) * 0x1p-24f >= a.rate ? 1.f/(1.f-a.rate) : 0.f;
+            }
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                float x = a.x[i];
+                if (Kind == ReLU) a.y[i] = fmaxf(0.f, x);
+                if (Kind == Swish) a.y[i] = x/(1.f+expf(-x));
+                if (Kind == Sigmoid) a.y[i] = 1.f/(1.f+expf(-x));
+                if (Kind == Dropout) a.y[i] = x * mask(a, i);
+                if (Kind == Add) a.y[i] = x + a.skip[i];
+            }
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                float g = a.dy[i];
+                if (Kind == ReLU) g *= a.y[i] > 0.f;
+                if (Kind == Swish) {
+                    float s = 1.f/(1.f+expf(-a.x[i]));
+                    g *= s + a.y[i]*(1.f-s);
+                }
+                if (Kind == Sigmoid) g *= a.y[i]*(1.f-a.y[i]);
+                if (Kind == Dropout) g *= mask(a, i);
+                if (Kind == Add) put<AccSkip>(a.dskip, i, g);
+                put<Acc>(a.dx, i, g);
+            }
+        };
+
+        template<int C, int Area, bool Add> struct Norm {
+            static __device__ int pos(int j) { return (j/Area*C+blockIdx.x)*Area+j%Area; }
+            static __device__ void forward(Args a) {
+                int c = blockIdx.x, m = a.n*Area;
+                float mean = a.aux[c], var = a.aux[C+c];
+                if (a.training) {
+                    float s = 0.f;
+                    for (int j = threadIdx.x; j < m; j += 256) s += a.x[pos(j)];
+                    mean = sum(s)/m;
+                    s = 0.f;
+                    for (int j = threadIdx.x; j < m; j += 256) {
+                        float d = a.x[pos(j)]-mean;
+                        s += d*d;
+                    }
+                    var = sum(s)/m;
+                    if (!threadIdx.x) {
+                        a.aux[c] += a.rate*(mean-a.aux[c]);
+                        a.aux[C+c] += a.rate*(var-a.aux[C+c]);
+                        a.aux[2*C+c] = mean;
+                        a.aux[3*C+c] = rsqrtf(var+1.e-5f);
+                    }
+                }
+                float scale = a.p[c]*rsqrtf(var+1.e-5f);
+                for (int j = threadIdx.x; j < m; j += 256) {
+                    int i = pos(j);
+                    a.y[i] = (a.x[i]-mean)*scale+a.p[C+c];
+                }
+            }
+            static __device__ void backward(Args a) {
+                int c = blockIdx.x, m = a.n*Area;
+                float mean = a.aux[2*C+c], inv = a.aux[3*C+c], dg = 0.f, db = 0.f;
+                for (int j = threadIdx.x; j < m; j += 256) {
+                    int i = pos(j);
+                    dg += a.dy[i]*(a.x[i]-mean)*inv;
+                    db += a.dy[i];
+                }
+                dg = sum(dg);
+                db = sum(db);
+                if (!threadIdx.x) { a.dp[c] = dg; a.dp[C+c] = db; }
+                for (int j = threadIdx.x; j < m; j += 256) {
+                    int i = pos(j);
+                    float dx = a.p[c]*inv*(a.dy[i]-(db+(a.x[i]-mean)*inv*dg)/m);
+                    put<Add>(a.dx, i, dx);
+                }
+            }
+        };
+
+        struct Transform { int x, y, flip; };
+        __device__ int reflect(int x, int size) {
+            return x < 0 ? -x : (x < size ? x : 2*(size-1)-x);
+        }
+        template<int C, int H, int W> __device__ void decodeImpl(Args a) {
+            constexpr int Area = H*W, Size = C*Area;
+            int i = index();
+            if (i >= a.count) return;
+            if (i == 0 && a.control) *(Control*)a.p = *a.control;
+            auto bytes = (const unsigned char*)a.x;
+            int j = i;
+            if (a.control && a.control->augment) {
+                auto transform = ((const Transform*)bytes)[i/Size];
+                bytes += a.n*sizeof(Transform);
+                int x = transform.flip ? W-1-i%W : i%W;
+                int y = i/W%H;
+                j = i/Area*Area + reflect(y+transform.y, H)*W + reflect(x+transform.x, W);
+            }
+            if (a.salt == 1) {
+                constexpr int stride = (Size-1)/8+1;
+                int bit = Size%8 == 0 ? j : j%Size;
+                int offset = Size%8 == 0 ? 0 : j/Size*stride;
+                a.y[i] = (bytes[offset+bit/8] >> (bit%8)) & 1;
+                return;
+            }
+            if constexpr (C == 3) {
+                if (a.salt == 3) j = j/Size*Size + j%Area*3 + j/Area%3;
+            }
+            a.y[i] = bytes[j]*(1.f/255.f);
+        }
+        enum Loss { CrossEntropy, MeanSquaredError, MeanAbsoluteError };
+        // One warp per image keeps wide class rows coalesced without materializing one-hot targets.
+        template<int O> __device__ void sparseObjective(Args a) {
+            int n = index()/32, lane = threadIdx.x%32;
+            if (n >= a.n) return;
+            int label = ((const int*)a.skip)[n];
+            const float *row = a.y+n*O;
+            float peak = row[lane];
+            for (int j = lane+32; j < O; j += 32) peak = fmaxf(peak, row[j]);
+            for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+            int prediction = O;
+            float denom = 0.f;
+            for (int j = lane; j < O; j += 32) {
+                if (row[j] == peak) prediction = min(prediction, j);
+                denom += expf(row[j]-peak);
+            }
+            for (int d = 16; d; d >>= 1) prediction = min(prediction, __shfl_down_sync(0xffffffff, prediction, d));
+            denom = warpSum(denom);
+            denom = __shfl_sync(0xffffffff, denom, 0);
+            if (!lane) {
+                a.p[2*n] = logf(denom)-(row[label]-peak);
+                a.p[2*n+1] = prediction != label;
+            }
+            for (int j = lane; j < O; j += 32)
+                a.dy[n*O+j] = (expf(row[j]-peak)/denom-float(j == label))/a.n;
+        }
+        template<int O, Loss Kind> __device__ void objectiveImpl(Args a) {
+            if constexpr (Kind == CrossEntropy && O > 32) {
+                if (a.skip) { sparseObjective<O>(a); return; }
+            }
+            int n = index();
+            if (n >= a.n) return;
+            int start = n*O, prediction = 0, label = 0;
+            float loss = 0.f, error = 0.f, denom = 0.f, maxLogit = a.y[start];
+            for (int j = 0; j < O; ++j) {
+                int i = start+j;
+                if (a.y[i] > maxLogit) { prediction = j; maxLogit = a.y[i]; }
+                if (!a.skip && a.x[i] > a.x[start+label]) label = j;
+                if (Kind != CrossEntropy) denom += a.aux[i];
+            }
+            if (Kind == CrossEntropy) {
+                if (a.skip) label = ((int*)a.skip)[n];
+                for (int j = 0; j < O; ++j) denom += expf(a.y[start+j]-maxLogit);
+                error = prediction != label;
+            }
+            for (int j = 0; j < O; ++j) {
+                int i = start+j;
+                float g;
+                if (Kind == CrossEntropy) {
+                    float z = a.y[i]-maxLogit;
+                    float target = a.skip ? float(j == label) : a.x[i];
+                    loss += target*(logf(denom)-z);
+                    g = expf(z)/denom-target;
+                } else {
+                    float weight = a.aux[i]/denom;
+                    float d = weight == 0.f ? 0.f : a.y[i]-a.x[i];
+                    error += weight*fabsf(d);
+                    loss += weight*(Kind == MeanSquaredError ? d*d : fabsf(d));
+                    g = weight*(Kind == MeanSquaredError ? 2.f*d : float((d>0.f)-(d<0.f)));
+                }
+                a.dy[i] = g/a.n;
+            }
+            a.p[2*n] = loss;
+            a.p[2*n+1] = error;
+        }
+
+        __device__ void adamW(Args a, float blend1, float blend2, float epsilon) {
+            int i = index();
+            if (i >= a.count) return;
+            Control c = *a.control;
+            float g = a.dp[i];
+            float &m = a.aux[i], &v = a.aux[a.count+i];
+            m += blend1*(g-m);
+            v += blend2*(g*g-v);
+            a.p[i] -= c.rate*(m*c.correction1/(sqrtf(v*c.correction2)+epsilon) + c.decay*a.p[i]);
+        }
+
+        template<bool Nesterov> __device__ void sgd(Args a, float momentum) {
+            int i = index();
+            if (i >= a.count) return;
+            Control c = *a.control;
+            float g = a.dp[i] + c.decay*a.p[i];
+            if (momentum != 0.f) {
+                float velocity = momentum*a.aux[i] + g;
+                a.aux[i] = velocity;
+                g = Nesterov ? g + momentum*velocity : velocity;
+            }
+            a.p[i] -= c.rate*g;
+        }
+        """;
+}
