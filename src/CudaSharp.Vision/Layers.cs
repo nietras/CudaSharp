@@ -58,6 +58,39 @@ public static class Layers
         };
     }
 
+    /// <summary>Passes the input through unchanged, for example as a branch of <see cref="Concat"/>.</summary>
+    /// <remarks>Adds no <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html">graph</see> nodes.</remarks>
+    public static VisionModule Identity() => static x => x;
+
+    /// <summary>Applies each branch to the same input and concatenates the results in channel order.
+    /// Branches may have different channel counts but must have equal spatial dimensions.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/tensorrt/latest/"/>.</remarks>
+    /// <example>
+    /// <code>
+    /// var grow = Concat(Identity(), Sequential(BatchNorm(), ReLU(), Conv2D(12, padding: 1)));
+    /// var model = Sequential(Conv2D(24, padding: 1), Repeat(4, grow), GlobalAveragePool2D(), Dense(10));
+    /// </code>
+    /// </example>
+    public static VisionModule Concat(params ReadOnlySpan<VisionModule> branches)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(branches.Length, 2, nameof(branches));
+        var modules = branches.ToArray();
+        foreach (var module in modules)
+        {
+            ArgumentNullException.ThrowIfNull(module, nameof(branches));
+        }
+        return input =>
+        {
+            var result = input.Apply(modules[0]);
+            for (var i = 1; i < modules.Length; ++i)
+            {
+                var branch = input.Apply(modules[i]);
+                result = result.Concat(branch);
+            }
+            return result;
+        };
+    }
+
     /// <summary>Adds a block to its input or to a projection of the same input. Shapes must agree.</summary>
     public static VisionModule Residual(VisionModule block, VisionModule? projection = null)
     {

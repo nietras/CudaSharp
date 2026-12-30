@@ -15,6 +15,7 @@ public sealed class ImageTraining
     readonly ImageDataset _dataset;
     readonly int[] _order;
     readonly int? _dataSeed;
+    ImageSample[] _results = [];
 
     /// <summary>Uses the trainer's current seed, including after a checkpoint restore.</summary>
     public ImageTraining(VisionTrainer trainer, ImageDataset dataset)
@@ -24,7 +25,7 @@ public sealed class ImageTraining
         _trainer = trainer;
         _dataset = dataset;
         _order = new int[dataset.Count];
-        UpdatesPerEpoch = (dataset.Count - 1) / trainer.BatchSizeLimit + 1;
+        UpdatesPerEpoch = UpdatesFor(dataset.Count);
         trainer.PrepareImages(dataset.Format, dataset.Count % trainer.BatchSizeLimit);
     }
 
@@ -34,6 +35,21 @@ public sealed class ImageTraining
 
     /// <summary>Optimizer updates in a complete epoch including its partial last batch.</summary>
     public int UpdatesPerEpoch { get; }
+
+    /// <summary>Returns the update count for a subset, including the exact partial batch.
+    /// Use this to size absolute schedules such as <see cref="TrainingSchedules.OneCycle"/>.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.</remarks>
+    public int UpdatesFor(int samples)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(samples);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(samples, _dataset.Count);
+        return (samples - 1) / _trainer.BatchSizeLimit + 1;
+    }
+
+    /// <summary>Completed draws in the current or last attempted epoch, enabled by TrackSamples,
+    /// Sampler or BatchCompleted. The buffer is reused on the next epoch. Validation and best-state restoration
+    /// do not replace these training results.</summary>
+    public ReadOnlyMemory<ImageSample> Samples { get; private set; }
 
     /// <summary>Time spent shuffling, reading and training the last completed epoch, excluding validation.</summary>
     public TimeSpan LastEpochDuration { get; private set; }
@@ -67,9 +83,8 @@ public sealed class ImageTraining
     public VisionMetrics TrainEpoch(Func<int, float> learningRate, float weightDecay = 0,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(learningRate);
-        TrainingParameters.CheckDecay(weightDecay);
-        return TrainEpoch((update, _) => new(learningRate(update), weightDecay), default, cancellationToken);
+        var options = new ImageFitOptions(1, learningRate) { WeightDecay = weightDecay };
+        return Fit(options, cancellationToken: cancellationToken).Training;
     }
 
     /// <summary>Shuffles and trains every sample once using an absolute optimizer schedule.</summary>
@@ -77,28 +92,8 @@ public sealed class ImageTraining
     public VisionMetrics TrainEpoch(Func<int, TrainingParameters> schedule, ImageAugmentation augmentation = default,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(schedule);
-        return TrainEpoch((update, _) => schedule(update), augmentation, cancellationToken);
-    }
-
-    VisionMetrics TrainEpoch(Func<int, int, TrainingParameters> schedule,
-        ImageAugmentation augmentation, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (augmentation.Padding >= Math.Min(_dataset.Width, _dataset.Height))
-        {
-            throw new ArgumentException("Reflection padding must be smaller than each image dimension.", nameof(augmentation));
-        }
-        var start = Stopwatch.GetTimestamp();
-        var seed = unchecked((_dataSeed ?? _trainer.Seed) + _trainer.Updates * (int)0x9E3779B9);
-        _dataset.Shuffle(_order, new Random(seed));
-        var readerSeed = seed ^ 0x5A17D3E9;
-        var readerRandom = new Random(readerSeed);
-        var sample = augmentation.CreateSampler(readerSeed);
-        var metrics = _trainer.RunDataset(_dataset, _order, readerRandom, schedule, cancellationToken, sample);
-        LastEpochDuration = Stopwatch.GetElapsedTime(start);
-        LastValidationDuration = TimeSpan.Zero;
-        return metrics;
+        var options = new ImageFitOptions(1, schedule) { Augmentation = augmentation };
+        return Fit(options, cancellationToken: cancellationToken).Training;
     }
 
     /// <summary>Trains with per-epoch validation and restores the weights and optimizer state with lowest
@@ -119,13 +114,11 @@ public sealed class ImageTraining
     {
         ArgumentNullException.ThrowIfNull(options);
         cancellationToken.ThrowIfCancellationRequested();
-        var schedule = options.Schedule;
-        if (schedule == null)
-        {
-            var rate = options.LearningRate ?? WarmupCosine(options.Epochs, options.PeakRate!.Value);
-            schedule = update => new(rate(update), options.WeightDecay);
-        }
-        var settings = new ImageEpochSettings(schedule, options.Augmentation);
+        Samples = default;
+        var rate = options.LearningRate;
+        var rateBatches = 0;
+        var rateOffset = 0;
+        var settings = new ImageEpochSettings(options.Schedule ?? DefaultSchedule, options.Augmentation);
         VisionEpoch? previous = null;
         Func<VisionMetrics>? validate = null;
         if (validation != null)
@@ -146,16 +139,59 @@ public sealed class ImageTraining
         }
         return _trainer.FitCore(options.Epochs, Train, validate, Report, cancellationToken, options.Patience);
 
+        TrainingParameters DefaultSchedule(int update) => new(rate!(update + rateOffset), options.WeightDecay);
+
         VisionMetrics Train(int epoch)
         {
+            var start = Stopwatch.GetTimestamp();
             var first = _trainer.Updates;
+            var seed = unchecked((_dataSeed ?? _trainer.Seed) + first * (int)0x9E3779B9);
+            var context = new EpochContext(epoch, options.Epochs, first, UpdatesPerEpoch, previous);
+            var count = SelectSamples(options, context, seed);
+            var batches = UpdatesFor(count);
+            if (options.PeakRate is float peakRate && batches != rateBatches)
+            {
+                // Each epoch occupies one equal portion of the curve even if future budgets are unknown.
+                rate = LearningRates.WarmupCosine(peakRate, checked(options.Epochs * batches));
+                rateBatches = batches;
+                rateOffset = (epoch - 1) * batches - first;
+            }
             if (options.TuneEpoch != null)
             {
-                var context = new EpochContext(epoch, options.Epochs, first, UpdatesPerEpoch, previous);
-                settings = options.TuneEpoch(context, settings);
+                settings = options.TuneEpoch(context with { UpdatesPerEpoch = batches }, settings);
                 ArgumentNullException.ThrowIfNull(settings.Schedule);
             }
-            return TrainEpoch(Parameters, settings.Augmentation, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (settings.Augmentation.Padding >= Math.Min(_dataset.Width, _dataset.Height))
+            {
+                throw new ArgumentException("Reflection padding must be smaller than each image dimension.", nameof(options));
+            }
+            Samples = default;
+            Memory<ImageSample> results = default;
+            if (options.TrackSamples || options.Sampler != null || options.BatchCompleted != null)
+            {
+                if (_results.Length < count)
+                {
+                    _results = new ImageSample[count];
+                }
+                results = _results.AsMemory(0, count);
+            }
+            var readerSeed = seed ^ 0x5A17D3E9;
+            var readerRandom = new Random(readerSeed);
+            var sample = settings.Augmentation.CreateSampler(readerSeed);
+            var metrics = _trainer.RunDataset(_dataset, _order.AsMemory(0, count), readerRandom, Parameters,
+                cancellationToken, sample, results, Completed);
+            LastEpochDuration = Stopwatch.GetElapsedTime(start);
+            LastValidationDuration = TimeSpan.Zero;
+            return metrics;
+
+            BatchContext Batch(int update, int samples) => new(epoch, update - first + 1, batches, samples, update);
+
+            void Completed(int offset, ReadOnlySpan<ImageSample> draws)
+            {
+                Samples = results[..(offset + draws.Length)];
+                options.BatchCompleted?.Invoke(Batch(first + offset / _trainer.BatchSizeLimit, draws.Length), draws);
+            }
 
             TrainingParameters Parameters(int update, int samples)
             {
@@ -164,8 +200,7 @@ public sealed class ImageTraining
                 {
                     return parameters;
                 }
-                var batch = new BatchContext(epoch, update - first + 1, UpdatesPerEpoch, samples, update);
-                return options.TuneBatch(batch, parameters);
+                return options.TuneBatch(Batch(update, samples), parameters);
             }
         }
 
@@ -174,5 +209,28 @@ public sealed class ImageTraining
             previous = epoch;
             progress?.Invoke(epoch);
         }
+    }
+
+    int SelectSamples(ImageFitOptions options, EpochContext context, int seed)
+    {
+        var random = new Random(seed);
+        if (options.Sampler is not { } sampler)
+        {
+            _dataset.Shuffle(_order, random);
+            return _order.Length;
+        }
+        _dataset.ShuffleForSampling(_order, random, options.GroupLocalSampling);
+        var count = sampler(context, random, Samples.Span, _order);
+        if (count <= 0 || count > _order.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampler), "Return between one and the dataset size draws.");
+        }
+        var selected = _order.AsSpan(0, count);
+        if (selected.ContainsAnyExceptInRange(0, _dataset.Count - 1))
+        {
+            throw new ArgumentException("Sampler returned an index outside the training split.", nameof(sampler));
+        }
+        _dataset.GroupDraws(selected, random);
+        return count;
     }
 }

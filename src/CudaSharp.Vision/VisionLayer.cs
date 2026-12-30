@@ -11,7 +11,7 @@ public sealed class VisionLayer
 {
     internal enum Operation
     {
-        Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add
+        Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add, Concat
     }
 
     VisionLayer(Operation op, VisionLayer? input, int channels, int height, int width,
@@ -185,6 +185,19 @@ public sealed class VisionLayer
             throw new ArgumentException("Residual branches need identical shapes and a shared input.", nameof(other));
         }
         return new(Operation.Add, this, Channels, Height, Width, skip: other);
+    }
+
+    /// <summary>Appends the other branch's channels after these channels for each image.</summary>
+    /// <remarks>Both branches must share their input and spatial shape. See
+    /// <see href="https://docs.nvidia.com/deeplearning/tensorrt/latest/"/>.</remarks>
+    public VisionLayer Concat(VisionLayer other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        if (Height != other.Height || Width != other.Width || Root() != other.Root())
+        {
+            throw new ArgumentException("Concatenation requires equal spatial shapes and a shared input.", nameof(other));
+        }
+        return new(Operation.Concat, this, checked(Channels + other.Channels), Height, Width, skip: other);
     }
 
     VisionLayer Root()

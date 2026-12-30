@@ -32,9 +32,18 @@ public partial class Program
             $"peak LR {fit.PeakRate}, decay {fit.WeightDecay}, seed {trainer.Seed}");
         if (options.OneCycle)
         {
-            var cycle = training.OneCycle(fit.Epochs, fit.PeakRate!.Value, fit.WeightDecay);
+            var batches = training.UpdatesFor(options.SamplesPerEpoch ?? train.Count);
+            var cycle = TrainingSchedules.OneCycle(fit.PeakRate!.Value, checked(fit.Epochs * batches),
+                trainer.Updates, weightDecay: fit.WeightDecay);
             fit = new ImageFitOptions(fit.Epochs, cycle) { Augmentation = fit.Augmentation, Patience = fit.Patience };
             Console.WriteLine("One Cycle: 30% cosine rise, inverse momentum 0.95 -> 0.85 -> 0.95");
+        }
+        if (options.ReplayHard || options.SamplesPerEpoch.HasValue)
+        {
+            var count = options.SamplesPerEpoch ?? train.Count;
+            var sampler = options.ReplayHard ? ImageSamplers.ReplayHard(samplesPerEpoch: count) : ImageSamplers.Subset(count);
+            fit = fit with { Sampler = sampler, GroupLocalSampling = options.Dataset.IsImageNet() && count < train.Count };
+            Console.WriteLine($"Training draws per epoch: {count:N0}, hard replay: {options.ReplayHard}");
         }
         if (fit.Augmentation != default)
         {

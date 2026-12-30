@@ -14,6 +14,7 @@ sealed class VisionPlan
         int ParameterOffset, int StatOffset)
     {
         public bool Fused => Layer != Output;
+        public bool NeedsBackward => Source != 0 || Skip >= 0 || Layer.Op == Operation.BatchNorm;
         public int InputTile => Layer.Op == Operation.Conv && Layer.Source!.Channels / Layer.Groups % 4 == 0 ? 4 : 1;
 
         public int OutputTile
@@ -164,6 +165,7 @@ sealed class VisionPlan
                 Operation.Dense => $"Dense<{x.Elements},{y.Elements},{bias},{add}>",
                 Operation.BatchNorm => $"Norm<{x.Channels},{x.Height * x.Width},{add}," +
                     $"{(step.Fused ? y.Op.ToString() : "Identity")}>",
+                Operation.Concat => $"Concat<{x.Elements},{l.Skip!.Elements},{add},{addSkip}>",
                 Operation.MaxPool or Operation.AveragePool =>
                     $"Pool<{x.Height},{x.Width},{l.KernelHeight},{l.KernelWidth},{(l.Op == Operation.MaxPool ? 1 : 0)},{add}>",
                 _ => $"Point<{l.Op},{add},{addSkip}>"
@@ -174,7 +176,7 @@ sealed class VisionPlan
             {
                 Kernel("classifier", $"L{i}::classifier(a)");
             }
-            if (step.Source != 0 || l.Op is Operation.BatchNorm or Operation.Add)
+            if (step.NeedsBackward)
             {
                 Kernel($"b{i}", $"L{i}::backward(a)");
             }

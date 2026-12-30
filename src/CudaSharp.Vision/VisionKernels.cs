@@ -252,6 +252,24 @@ static class VisionKernels
             }
         };
 
+        template<int Left, int Right, bool Acc, bool AccSkip> struct Concat {
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                int n = i/(Left+Right), j = i%(Left+Right);
+                a.y[i] = j < Left ? a.x[n*Left+j] : a.skip[n*Right+(j-Left)];
+            }
+            static __device__ void backward(Args a) {
+                constexpr int Width = Left > Right ? Left : Right;
+                int i = index();
+                if (i >= a.n*Width) return;
+                int n = i/Width, j = i%Width, offset = n*(Left+Right);
+                // One thread owns both writes if a branch appears twice. Match the plan's writer order.
+                if (j < Right) put<AccSkip>(a.dskip, n*Right+j, a.dy[offset+Left+j]);
+                if (j < Left) put<Acc>(a.dx, n*Left+j, a.dy[offset+j]);
+            }
+        };
+
         enum Op { Identity, ReLU, Swish, Sigmoid, Dropout, Add };
         template<Op Kind> __device__ float activate(float x) {
             if constexpr (Kind == ReLU) return fmaxf(0.f, x);

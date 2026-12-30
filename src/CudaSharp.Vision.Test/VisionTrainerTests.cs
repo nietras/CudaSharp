@@ -56,6 +56,47 @@ public class VisionTrainerTests
         CheckOnnx(restored, images, 13, 1, 8, 12);
     }
 
+    /// <summary>Concatenating a shared branch twice must sum both gradients, even when the first
+    /// outer branch is the raw input and only the second branch has trainable parameters.</summary>
+    [TestMethod]
+    public void ConcatAccumulatesSharedBranchGradients()
+    {
+        RequireDevice();
+        var input = VisionLayer.Input(1, 1, 1);
+        var projected = input.Dense(1, bias: false);
+        var model = input.Concat(projected.Concat(projected));
+        using var trainer = new VisionTrainer(model, 3, new Sgd(), VisionLoss.MeanSquaredError);
+        float[] images = [1, -2];
+        float[] targets = [1, 0, 2, -2, 1, -1];
+        var predictions = new float[6];
+        trainer.Predict(images, predictions);
+        var weight = predictions[1];
+        var gradient = (weight + weight - 2 - 2 * (-4 * weight)) / 3;
+        trainer.Train(new(images, targets), 0.1f);
+        trainer.Predict(images, predictions);
+        for (var n = 0; n < images.Length; ++n)
+        {
+            Assert.AreEqual(images[n], predictions[n * 3]);
+            Assert.AreEqual(images[n] * (weight - 0.1f * gradient), predictions[n * 3 + 1], 1e-6f);
+            Assert.AreEqual(predictions[n * 3 + 1], predictions[n * 3 + 2]);
+        }
+        CheckOnnx(trainer, images, 2, 1, 1, 1);
+    }
+
+    /// <summary>Checks per-image channel order through a multi-scale classifier with a partial batch.</summary>
+    [TestMethod]
+    public void MultiBranchClassifierExportsInChannelOrder()
+    {
+        RequireDevice();
+        var branches = Concat(Identity(), Conv2D(4, 1), Sequential(Conv2D(6, padding: 1), BatchNorm(), ReLU()));
+        var model = Sequential(branches, Conv2D(5, 1), GlobalAveragePool2D(), Dense(3));
+        var input = VisionLayer.Input(2, 7, 11);
+        using var trainer = new VisionTrainer(input.Apply(model), 5);
+        var images = Images(3 * input.Elements);
+        trainer.Train(new(images, new float[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 }), 0.01f);
+        CheckOnnx(trainer, images, 3, 2, 7, 11);
+    }
+
     /// <summary>Checks tiled input channels and separate bias blocks against a grouped linear SGD step.</summary>
     [TestMethod]
     public void TiledGroupedWeightGradientsMatchCpu()
@@ -599,7 +640,7 @@ public class VisionTrainerTests
         using var device = model.Compile(data, 2);
         using var explicitPixels = model.Compile(data, 2);
         var start = 0;
-        var actual = device.RunDataset(data, [0, 1, 2], null, (_, _) => new(0.01f), default, batch =>
+        var actual = device.RunDataset(data, new[] { 0, 1, 2 }, null, (_, _) => new(0.01f), default, batch =>
         {
             transforms.AsSpan(start, batch.Length).CopyTo(batch);
             start += batch.Length;
@@ -794,6 +835,109 @@ public class VisionTrainerTests
             Assert.AreEqual(training.TrainEpoch(rate, 0.1f), epoch.Training);
         }
         Assert.AreEqual(reference.EvaluateImages(data), trainer.EvaluateImages(data));
+    }
+
+    /// <summary>Feedback stays paired with indices and labels across both slots, repeats, short
+    /// batches and validation. The next epoch can shrink in response to the recorded errors.</summary>
+    [TestMethod]
+    public void AdaptiveSubsetsReportPerDrawResultsAndActualSchedulePosition()
+    {
+        RequireDevice();
+        int[] labels = [0, 1, 0, 1, 0, 1, 0, 1, 0];
+        var data = ImageDataset.FromMemory(new(new byte[labels.Length], labels), ImageFormat.Planar8, 1, 1, 1);
+        using var trainer = Dense(2).Compile(data, 2);
+        var training = new ImageTraining(trainer, data);
+        var batches = new List<BatchContext>();
+        var updates = new List<int>();
+        var rates = new List<float>();
+        var history = new List<ImageSample[]>();
+        var options = new ImageFitOptions(2, 0.01f)
+        {
+            Sampler = (e, _, previous, order) =>
+            {
+                if (e.Epoch == 1)
+                {
+                    Assert.IsTrue(previous.IsEmpty);
+                    new int[] { 8, 1, 4, 3, 1, 6, 2 }.CopyTo(order);
+                    return 7;
+                }
+                Assert.IsTrue(e.Previous!.Value.HasValidation);
+                CollectionAssert.AreEqual(history[0], previous.ToArray());
+                var hardest = previous.ToArray().MaxBy(s => s.Loss);
+                order[..3].Fill(hardest.Index);
+                return 3;
+            },
+            TuneEpoch = (e, settings) =>
+            {
+                updates.Add(e.UpdatesPerEpoch);
+                return settings;
+            },
+            TuneBatch = (_, p) =>
+            {
+                rates.Add(p.LearningRate);
+                return p;
+            },
+            BatchCompleted = (batch, results) =>
+            {
+                batches.Add(batch);
+                Assert.AreEqual(batch.Samples, results.Length);
+                Assert.AreEqual((batch.Batch - 1) * 2 + results.Length, training.Samples.Length);
+                foreach (var result in results)
+                {
+                    Assert.AreEqual(labels[result.Index], result.Label);
+                }
+            }
+        };
+        training.Fit(options, data, epoch =>
+        {
+            var draws = training.Samples.ToArray();
+            history.Add(draws);
+            Check(draws, epoch.Training);
+            Assert.AreEqual(data.Count, epoch.Validation.Samples);
+        });
+        CollectionAssert.AreEqual(new[] { 8, 1, 4, 3, 1, 6, 2 }, history[0].Select(r => r.Index).ToArray());
+        Assert.IsTrue(history[1].All(s => s.Index == history[0].MaxBy(r => r.Loss).Index));
+        CollectionAssert.AreEqual(new[] { 4, 2 }, updates);
+        CollectionAssert.AreEqual(new[] { 0, 1, 2, 3, 4, 5 }, batches.Select(b => b.Update).ToArray());
+        Assert.AreEqual(new BatchContext(2, 2, 2, 1, 5), batches[^1]);
+        Assert.AreEqual(0.001f, rates[0], 1e-8f);
+        Assert.AreEqual(0.0001f, rates[^1], 1e-8f);
+        var evaluation = new ImageSample[data.Count];
+        var before = trainer.Updates;
+        var score = trainer.EvaluateSamples(data, evaluation);
+        Check(evaluation, score);
+        Assert.AreEqual(before, trainer.Updates);
+        Assert.AreEqual(trainer.EvaluateImages(data), score);
+        CollectionAssert.AreEqual(Enumerable.Range(0, data.Count).ToArray(), evaluation.Select(s => s.Index).ToArray());
+        CollectionAssert.AreEqual(history[^1], training.Samples.ToArray());
+
+        static void Check(ImageSample[] draws, VisionMetrics metrics)
+        {
+            Assert.AreEqual(metrics.Samples, draws.Length);
+            Assert.AreEqual(metrics.Loss, draws.Average(s => (double)s.Loss), 1e-12);
+            Assert.AreEqual(metrics.Error, (double)draws.Count(s => s.Misclassified) / draws.Length);
+        }
+    }
+
+    /// <summary>Reject invalid samples before opening a stream or submitting a GPU update.</summary>
+    [TestMethod]
+    public void RejectsInvalidSamplerOutputBeforeOpeningStream()
+    {
+        RequireDevice();
+        var data = new ImageDataset(4, ImageFormat.Planar8, 1, 1, 1, [2, 2], _ => throw new InvalidOperationException());
+        using var trainer = Dense(2).Compile(data, 2);
+        var options = new ImageFitOptions(1, 0.01f);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            trainer.FitImages(data, options with { Sampler = (_, _, _, _) => 0 }));
+        Assert.ThrowsExactly<ArgumentException>(() => trainer.FitImages(data, options with
+        {
+            Sampler = (_, _, _, order) =>
+            {
+                order[0] = data.Count;
+                return 1;
+            }
+        }));
+        Assert.AreEqual(0, trainer.Updates);
     }
 
     /// <summary>Epoch tuning sees the prior validation result. Per-batch changes do not leak into

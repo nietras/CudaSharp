@@ -59,8 +59,10 @@ public sealed partial class VisionTrainer
                         affine.Attribute.Add(Int("transB", 1));
                         graph.Initializer.Add(new TensorProto
                         {
-                            Name = y + ".shape", DataType = (int)TensorProto.Types.DataType.Int64,
-                            Dims = { 4 }, Int64Data = { 0, c, 1, 1 }
+                            Name = y + ".shape",
+                            DataType = (int)TensorProto.Types.DataType.Int64,
+                            Dims = { 4 },
+                            Int64Data = { 0, c, 1, 1 }
                         });
                         Node("Reshape", y, y + ".vector", y + ".shape");
                     }
@@ -88,6 +90,9 @@ public sealed partial class VisionTrainer
                 case Operation.Add:
                     Node("Add", y, x, names[layer.Skip!]);
                     break;
+                case Operation.Concat:
+                    Node("Concat", y, x, names[layer.Skip!]).Attribute.Add(Int("axis", 1));
+                    break;
                 case Operation.Dropout:
                     y = x;
                     break;
@@ -113,7 +118,9 @@ public sealed partial class VisionTrainer
         }
         var model = new ModelProto
         {
-            IrVersion = 8, Graph = graph, ProducerName = "CudaSharp.Vision",
+            IrVersion = 8,
+            Graph = graph,
+            ProducerName = "CudaSharp.Vision",
             OpsetImport = { new OperatorSetIdProto { Version = 17 } }
         };
         model.WriteTo(destination);
@@ -129,7 +136,9 @@ public sealed partial class VisionTrainer
         {
             graph.Initializer.Add(new TensorProto
             {
-                Name = name, Dims = { shape }, DataType = (int)TensorProto.Types.DataType.Float,
+                Name = name,
+                Dims = { shape },
+                DataType = (int)TensorProto.Types.DataType.Float,
                 RawData = ByteString.CopyFrom(MemoryMarshal.AsBytes(data.AsSpan(start, count)))
             });
             return name;

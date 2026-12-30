@@ -44,7 +44,8 @@ public readonly record struct BatchContext(int Epoch, int Batch, int BatchesPerE
 /// </example>
 public sealed record ImageFitOptions
 {
-    /// <summary>Starts a new warmup and cosine decay at the current optimizer update on each fit.</summary>
+    /// <summary>Starts a new warmup and cosine decay on each fit. Sampled epochs occupy equal
+    /// portions of the schedule, even when the number of batches varies.</summary>
     public ImageFitOptions(int epochs, float peakRate)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(epochs);
@@ -73,7 +74,7 @@ public sealed record ImageFitOptions
         Schedule = schedule;
     }
 
-    /// <summary>Maximum number of full passes over the training split.</summary>
+    /// <summary>Maximum number of sampled training epochs.</summary>
     public int Epochs { get; }
 
     /// <summary>Peak rate of the per-fit schedule, or null when using an absolute schedule.</summary>
@@ -84,6 +85,48 @@ public sealed record ImageFitOptions
 
     /// <summary>Absolute schedule for all optimizer parameters, if supplied.</summary>
     public Func<int, TrainingParameters>? Schedule { get; }
+
+    /// <summary>Selects training draws before TuneEpoch. Null retains the dataset's full shuffle.
+    /// For example, <c>ImageSamplers.ReplayHard(samplesPerEpoch: 10000)</c> mixes fresh draws
+    /// with prior high-loss examples. Validation always visits the whole split in order.</summary>
+    /// <remarks>Each fit starts without previous draws. For exact continuation of an adaptive
+    /// policy across fits, preserve its feedback separately from the trainer checkpoint.</remarks>
+    /// <example>
+    /// <code>
+    /// Sampler = (epoch, random, previous, order) =>
+    /// {
+    ///     if (epoch.Previous is not { HasValidation: true, Validation.Error: &lt; 0.1 })
+    ///     {
+    ///         return order.Length;
+    ///     }
+    ///     var count = 0;
+    ///     foreach (var draw in previous)
+    ///     {
+    ///         if (draw.Misclassified)
+    ///         {
+    ///             order[count++] = draw.Index;
+    ///         }
+    ///     }
+    ///     return Math.Max(count, (order.Length - 1) / 2 + 1);
+    /// }
+    /// </code>
+    /// </example>
+    public ImageSampler? Sampler { get; init; }
+
+    /// <summary>Give the sampler a shuffled sequence of groups starting at a random image.
+    /// Short prefixes read fewer compressed groups, with equal marginal inclusion probability
+    /// but correlated draws. Use only when groups mix classes. Ignored for ungrouped data
+    /// or when no sampler is configured.</summary>
+    public bool GroupLocalSampling { get; init; }
+
+    /// <summary>Retain per-draw results in <see cref="ImageTraining.Samples"/> without changing
+    /// sampling. Automatically enabled by <see cref="Sampler"/> or <see cref="BatchCompleted"/>.</summary>
+    public bool TrackSamples { get; init; }
+
+    /// <summary>Receives individual training results in submission order as staging slots finish.
+    /// A later batch may already be queued. Copy any results needed after the callback returns.
+    /// Never reenter the trainer from this callback.</summary>
+    public Action<BatchContext, ReadOnlySpan<ImageSample>>? BatchCompleted { get; init; }
 
     /// <summary>Runs before each training epoch. The returned settings carry over to the next
     /// epoch, allowing validation-driven changes to the schedule and augmentation.</summary>

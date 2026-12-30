@@ -152,9 +152,14 @@ public sealed partial class VisionTrainer
                 var step = _plan.Steps[i];
                 var l = step.Layer;
                 var headHandled = classifier && i == _args.Length - 1;
-                if (!headHandled && (step.Source != 0 || l.Op is Operation.BatchNorm or Operation.Add))
+                if (!headHandled && step.NeedsBackward)
                 {
-                    var blocks = l.Op == Operation.BatchNorm ? l.Channels : Blocks(_args[step.Source].Count / step.InputTile);
+                    var blocks = l.Op switch
+                    {
+                        Operation.BatchNorm => l.Channels,
+                        Operation.Concat => Blocks(Math.Max(_args[step.Source].Count, _args[step.Skip].Count)),
+                        _ => Blocks(_args[step.Source].Count / step.InputTile)
+                    };
                     Launch($"b{i}", blocks, _args[i]);
                 }
                 if (l.Op is Operation.Conv or Operation.Dense)

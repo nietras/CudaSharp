@@ -157,6 +157,22 @@ public sealed partial class VisionTrainer
         return RunDataset(dataset, order, null, null, cancellationToken);
     }
 
+    /// <summary>Scores every sample without augmentation or updates and writes one result per
+    /// dataset index. The caller can reuse the buffer for later evaluations and sampling decisions.</summary>
+    /// <remarks>Uses the same <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html">graphs</see>
+    /// and transfers as <see cref="EvaluateImages(ImageDataset, CancellationToken)"/>.</remarks>
+    public VisionMetrics EvaluateSamples(ImageDataset dataset, Memory<ImageSample> results,
+        CancellationToken cancellationToken = default)
+    {
+        CheckDataset(dataset);
+        if (results.Length != dataset.Count)
+        {
+            throw new ArgumentException("Expected one result per dataset index.", nameof(results));
+        }
+        var order = Enumerable.Range(0, dataset.Count).ToArray();
+        return RunDataset(dataset, order, null, null, cancellationToken, results: results);
+    }
+
     internal void CheckDataset(ImageDataset dataset)
     {
         ArgumentNullException.ThrowIfNull(dataset);
@@ -168,14 +184,16 @@ public sealed partial class VisionTrainer
         }
     }
 
-    internal VisionMetrics RunDataset(ImageDataset dataset, int[] order, Random? random,
+    internal VisionMetrics RunDataset(ImageDataset dataset, ReadOnlyMemory<int> order, Random? random,
         Func<int, int, TrainingParameters>? schedule, CancellationToken cancellationToken,
-        Action<Span<Transform>>? sample = null)
+        Action<Span<Transform>>? sample = null, Memory<ImageSample> results = default,
+        Action<int, ReadOnlySpan<ImageSample>>? completed = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var start = 0;
         using var stream = dataset.OpenStream(order);
-        return RunImages(dataset.Format, NextCount, Read, schedule, cancellationToken, sample);
+        return RunImages(dataset.Format, NextCount, Read, schedule, cancellationToken, sample,
+            results.IsEmpty ? null : Collect);
 
         int NextCount() => Math.Min(_capacity, order.Length - start);
 
@@ -183,13 +201,24 @@ public sealed partial class VisionTrainer
         {
             if (stream == null)
             {
-                dataset.ReadBatch(order.AsMemory(start, labels.Length), images, labels, random);
+                dataset.ReadBatch(order.Slice(start, labels.Length), images, labels, random);
             }
             else
             {
                 stream.ReadBatch(images, labels, random);
             }
             start += labels.Length;
+        }
+
+        void Collect(int offset, ReadOnlySpan<int> labels, ReadOnlySpan<float> metrics)
+        {
+            var batch = results.Span.Slice(offset, labels.Length);
+            var indices = order.Span.Slice(offset, labels.Length);
+            for (var i = 0; i < batch.Length; ++i)
+            {
+                batch[i] = new(indices[i], labels[i], metrics[2 * i], metrics[2 * i + 1] != 0);
+            }
+            completed?.Invoke(offset, batch);
         }
     }
 
@@ -260,7 +289,8 @@ public sealed partial class VisionTrainer
     // Both indexed readers and caller-owned streams use the same upload, graph and result pipeline.
     VisionMetrics RunImages(ImageFormat format, Func<int> nextCount, Action<Span<byte>, Span<int>> read,
         Func<int, int, TrainingParameters>? schedule, CancellationToken cancellationToken,
-        Action<Span<Transform>>? sample = null)
+        Action<Span<Transform>>? sample = null,
+        Action<int, ReadOnlySpan<int>, ReadOnlySpan<float>>? collect = null)
     {
         var mode = schedule == null ? Mode.Evaluate : Mode.Train;
         var imageBytes = ImageDataset.EncodedSize(format, InputSize);
@@ -282,6 +312,7 @@ public sealed partial class VisionTrainer
                 }
                 var slot = _slots[index];
                 Finish(slot);
+                cancellationToken.ThrowIfCancellationRequested();
                 Control control = default;
                 double? product = null;
                 if (schedule != null)
@@ -363,6 +394,11 @@ public sealed partial class VisionTrainer
             if (!double.IsFinite(loss))
             {
                 throw new ArithmeticException("Non-finite training result. Restore a checkpoint before continuing.");
+            }
+            if (collect != null)
+            {
+                var labels = HostBytes(slot.Host + ControlSize * sizeof(float), slot.Pending * sizeof(int));
+                collect(samples, MemoryMarshal.Cast<byte, int>(labels), values);
             }
             samples = checked(samples + slot.Pending);
             slot.Pending = 0;

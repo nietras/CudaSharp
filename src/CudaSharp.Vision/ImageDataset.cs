@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -154,25 +155,85 @@ public sealed class ImageDataset
     {
         if (_shuffleGroups == null)
         {
-            ShuffleRange(order, 0);
+            ShuffleRange(order, 0, random);
             return;
         }
         var groups = _shuffleGroups.AsSpan().ToArray();
         random.Shuffle(groups);
         foreach (var (start, length) in groups)
         {
-            ShuffleRange(order[..length], start);
+            ShuffleRange(order[..length], start, random);
             order = order[length..];
         }
+    }
 
-        void ShuffleRange(Span<int> indices, int start)
+    internal void ShuffleForSampling(Span<int> order, Random random, bool groupLocal)
+    {
+        if (!groupLocal || _shuffleGroups is not { Length: > 1 })
         {
-            for (var i = 0; i < indices.Length; ++i)
-            {
-                indices[i] = start + i;
-            }
-            random.Shuffle(indices);
+            ShuffleRange(order, 0, random);
+            return;
         }
+        Shuffle(order, random);
+        // Start at a random image, not a group boundary: even short groups then have
+        // the same per-image inclusion probability for any fixed prefix length.
+        var start = random.Next(order.Length);
+        order[..start].Reverse();
+        order[start..].Reverse();
+        order.Reverse();
+    }
+
+    // Stable counting sort makes each selected group a single read, including duplicates.
+    internal void GroupDraws(Span<int> order, Random random)
+    {
+        if (_shuffleGroups is not { Length: > 1 } groups)
+        {
+            return;
+        }
+        var lookup = ArrayPool<int>.Shared.Rent(Count);
+        var grouped = ArrayPool<int>.Shared.Rent(order.Length);
+        try
+        {
+            var ids = new int[groups.Length];
+            var offsets = new int[groups.Length];
+            for (var i = 0; i < groups.Length; ++i)
+            {
+                var (start, length) = groups[i];
+                lookup.AsSpan(start, length).Fill(i);
+                ids[i] = i;
+            }
+            foreach (var index in order)
+            {
+                ++offsets[lookup[index]];
+            }
+            random.Shuffle(ids);
+            var offset = 0;
+            foreach (var id in ids)
+            {
+                var length = offsets[id];
+                offsets[id] = offset;
+                offset += length;
+            }
+            foreach (var index in order)
+            {
+                grouped[offsets[lookup[index]]++] = index;
+            }
+            grouped.AsSpan(0, order.Length).CopyTo(order);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(lookup);
+            ArrayPool<int>.Shared.Return(grouped);
+        }
+    }
+
+    internal static void ShuffleRange(Span<int> indices, int start, Random random)
+    {
+        for (var i = 0; i < indices.Length; ++i)
+        {
+            indices[i] = start + i;
+        }
+        random.Shuffle(indices);
     }
 
     public int Count { get; }

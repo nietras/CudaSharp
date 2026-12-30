@@ -61,6 +61,17 @@ public sealed class TrainingOptionsTests
             TrainingOptions.Parse(["--optimizer", "sgd", "--momentum", "0.7", "--one-cycle"]));
     }
 
+    /// <summary>A training draw budget is independent of the validation split.</summary>
+    [TestMethod]
+    public void ConfiguresReplayAndDrawBudget()
+    {
+        var options = TrainingOptions.Parse(["--samples-per-epoch", "123", "--one-cycle", "--replay-hard"]);
+        Assert.AreEqual(123, options.SamplesPerEpoch);
+        Assert.IsTrue(options.ReplayHard);
+        Assert.AreEqual(0, options.ValidationSize);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--samples-per-epoch", "0"]));
+    }
+
     /// <summary>Early stopping cannot implicitly use a test split for selection.</summary>
     [TestMethod]
     public void PatienceRequiresValidationAndEnablesSelection()
