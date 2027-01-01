@@ -16,19 +16,19 @@
   </ItemGroup>
   
   <ItemGroup>
-    <PackageReference Include="coverlet.collector" Version="10.0.1">
+    <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="PublicApiGenerator" Version="11.5.4" />
-    <PackageReference Include="MSTest" Version="4.4.1" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
 
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.win-x64" Version="13.4.2" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.json" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.win-x64" Version="13.5.1" />
   </ItemGroup>
 
 </Project>

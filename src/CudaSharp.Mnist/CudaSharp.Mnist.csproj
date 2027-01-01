@@ -29,7 +29,7 @@
     <PackageReference Include="OpenCvSharp5.runtime.win.slim" Version="5.1.0.20261220" />
     <PackageReference Include="OpenCvSharp5.official.runtime.linux-x64.slim" Version="5.1.0.20261220" />
     <PackageReference Include="Parquet.Net" Version="6.1.0" />
-    <PackageReference Include="System.Numerics.Tensors" Version="10.0.11" />
+    <PackageReference Include="System.Numerics.Tensors" Version="11.0.1" />
   </ItemGroup>
 
   <ItemGroup>
@@ -39,10 +39,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.4.2" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.5.1" />
   </ItemGroup>
 
 </Project>

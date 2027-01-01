@@ -4,6 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\CudaSharp.Mnist\CudaSharp.Mnist.csproj" />
-    <PackageReference Include="MSTest" Version="4.4.1" />
+    <PackageReference Include="MSTest" Version="4.5.3" />
   </ItemGroup>
 </Project>

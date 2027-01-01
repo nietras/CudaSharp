@@ -40,12 +40,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.json" Version="13.4.2" />
-    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.win-x64" Version="13.4.2" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.json" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc-builtins64_134.runtime.win-x64" Version="13.4.2.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.json" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvrtc64_130_0.runtime.win-x64" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.json" Version="13.5.1" />
+    <PackageReference Include="NtvLibs.cuda13.nvJitLink_130_0.runtime.win-x64" Version="13.5.1" />
   </ItemGroup>
 
 </Project>
