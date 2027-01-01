@@ -10,6 +10,8 @@ namespace CudaSharp.Vision;
 // Keep the logical graph intact for serialization. Only the execution plan folds single-consumer edges.
 sealed class VisionPlan
 {
+    const int NormTileSize = 4096;
+
     internal sealed record Step(VisionLayer Layer, VisionLayer Output, int Source, int Skip,
         int ParameterOffset, int StatOffset, bool Tensor)
     {
@@ -33,16 +35,23 @@ sealed class VisionPlan
 
         public int WeightBlocks => Layer.WeightCount / InputTile + (Layer.ParameterCount - Layer.WeightCount);
         public int Area => Output.Height * Output.Width;
+        int TensorInputChannels => Layer.Op == Operation.Dense ? Layer.FanIn : Layer.Source!.Channels;
+        int TensorInputArea => Layer.Op == Operation.Dense ? 1 : Layer.Source!.Height * Layer.Source.Width;
         public int TensorForwardWarps(int n) => Tiles(Output.Channels, 16) * Tiles(n * Area, 8);
-        public int TensorBackwardWarps(int n) => Tiles(Layer.Source!.Channels, 16) * Tiles(n * Area, 8);
+        public int TensorBackwardWarps(int n) => Tiles(TensorInputChannels, 16) * Tiles(n * TensorInputArea, 8);
         public int TensorWeightWarps(int n)
         {
             var samples = n * Area;
             var chunk = Math.Max(256, Tiles(samples, 512) * 16);
-            return Tiles(samples, chunk) * Tiles(Output.Channels, 16) * Tiles(Layer.Source!.Channels, 8);
+            return Tiles(samples, chunk) * Tiles(Output.Channels, 16) * Tiles(Layer.FanIn, 8);
         }
 
         public int TensorScratch(int n) => checked(Math.Min(32, Tiles(n * Area, 256)) * Layer.WeightCount);
+
+        public int NormTiles(int n) => n * Area < 4 * NormTileSize ? 1 : Tiles(n * Area, NormTileSize);
+
+        public int ScratchSize(int n) => Tensor ? TensorScratch(n) :
+            Layer.Op == Operation.BatchNorm && NormTiles(n) > 1 ? checked(2 * Layer.Channels * NormTiles(n)) : 0;
 
         static int Tiles(int count, int width) => 1 + (count - 1) / width;
     }
@@ -105,9 +114,7 @@ sealed class VisionPlan
             }
             var last = Layers[i];
             var tensor = precision != VisionPrecision.Float32 && layer == last && layer.Channels >= 16 &&
-                (layer.Op == Operation.Dense && layer.FanIn >= 16 ||
-                 layer is { Op: Operation.Conv, KernelWidth: 1, Stride: 1, Padding: 0, Groups: 1 } &&
-                 layer.Source!.Channels >= 16);
+                layer.FanIn >= 16 && (layer.Op == Operation.Dense || layer is { Op: Operation.Conv, Groups: 1 });
             indices.Add(last, steps.Count);
             steps.Add(new(layer, last, layer.Source == null ? -1 : indices[layer.Source],
                 layer.Skip == null ? -1 : indices[layer.Skip], ParameterCount, StatCount, tensor));
@@ -167,7 +174,7 @@ sealed class VisionPlan
         }
     }
 
-    public string Source()
+    public string Source(int capacity)
     {
         var code = new StringBuilder();
         code.AppendLine(CultureInfo.InvariantCulture, $"#define VISION_PRECISION {(int)Precision}");
@@ -191,12 +198,14 @@ sealed class VisionPlan
             var add = written.Add(step.Source) ? 0 : 1;
             var op = l.Op switch
             {
-                _ when step.Tensor => $"TensorAffine<{l.FanIn},{y.Channels},{step.Area},{bias},{add}>",
+                Operation.Dense when step.Tensor => $"TensorAffine<{l.FanIn},1,1,{y.Channels},1,1,1,1,0,{bias},{add}>",
+                Operation.Conv when step.Tensor => $"TensorAffine<{x.Channels},{x.Height},{x.Width}," +
+                    $"{y.Channels},{y.Height},{y.Width},{l.KernelWidth},{l.Stride},{l.Padding},{bias},{add}>",
                 Operation.Conv => $"Conv<{x.Channels},{x.Height},{x.Width},{y.Channels},{y.Height},{y.Width}," +
                     $"{l.KernelWidth},{l.Stride},{l.Padding},{l.Groups},{bias},{(step.Fused ? 2 : 1)}," +
                     $"{(step.Fused && y.Source == l ? 0 : 1)},{add},{step.InputTile},{step.OutputTile}>",
                 Operation.Dense => $"Dense<{x.Elements},{y.Elements},{bias},{add}>",
-                Operation.BatchNorm => $"Norm<{x.Channels},{x.Height * x.Width},{add}," +
+                Operation.BatchNorm => $"Norm<{x.Channels},{step.Area},{NormTileSize},{add}," +
                     $"{(step.Fused ? y.Op.ToString() : "Identity")}>",
                 Operation.Concat => $"Concat<{x.Elements},{l.Skip!.Elements},{add},{addSkip}>",
                 Operation.MaxPool or Operation.AveragePool =>
@@ -212,6 +221,15 @@ sealed class VisionPlan
             if (step.NeedsBackward)
             {
                 Kernel($"b{i}", $"L{i}::backward(a)");
+            }
+            if (l.Op == Operation.BatchNorm && step.NormTiles(capacity) > 1)
+            {
+                Kernel($"nf_part{i}", $"L{i}::forwardPartial(a)");
+                Kernel($"nf_stats{i}", $"L{i}::forwardStats(a)");
+                Kernel($"nf_apply{i}", $"L{i}::forwardApply(a)");
+                Kernel($"nb_part{i}", $"L{i}::backwardPartial(a)");
+                Kernel($"nb_stats{i}", $"L{i}::backwardStats(a)");
+                Kernel($"nb_apply{i}", $"L{i}::backwardApply(a)");
             }
             if (l.Op is Operation.Dense or Operation.Conv)
             {

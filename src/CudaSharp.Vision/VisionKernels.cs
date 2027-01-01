@@ -111,54 +111,72 @@ static class VisionKernels
             store(row+8, col+1, d3);
         }
 
-        template<int I, int O, int Area, bool Bias, bool Add> struct TensorAffine {
-            static __device__ int offset(int channel, int sample, int channels) {
-                return (sample/Area*channels+channel)*Area+sample%Area;
+        template<int C, int H, int W, int O, int Y, int X, int K, int S, int P, bool Bias, bool Add>
+        struct TensorAffine {
+            static constexpr int InArea = H*W, OutArea = Y*X, Taps = K*K, I = C*Taps;
+            template<int Channels, int Area> static __device__ int offset(int channel, int sample) {
+                return (sample/Area*Channels+channel)*Area+sample%Area;
+            }
+            static __device__ unsigned pixel(Args a, int i, int s) {
+                if constexpr (K == 1 && S == 1 && P == 0) {
+                    return a.x[offset<C, InArea>(i, s)].bits;
+                }
+                int k = i%Taps, y = s/X%Y*S+k/K-P, x = s%X*S+k%K-P;
+                if ((unsigned)y >= H || (unsigned)x >= W) return 0;
+                return a.x[((s/OutArea*C+i/Taps)*H+y)*W+x].bits;
+            }
+            static __device__ unsigned adjoint(Args a, int i, int s, float factor) {
+                if constexpr (K == 1 && S == 1 && P == 0) {
+                    return Feature::encode(a.dy[offset<O, OutArea>(i, s)]*factor);
+                }
+                int k = i%Taps, y = s/W%H+P-k/K, x = s%W+P-k%K;
+                if ((unsigned)y >= Y*S || (unsigned)x >= X*S || y%S || x%S) return 0;
+                return Feature::encode(a.dy[((s/InArea*O+i/Taps)*Y+y/S)*X+x/S]*factor);
             }
             static __device__ int warp() { return blockIdx.x*8 + threadIdx.x/32; }
             static __device__ float scale(Args a) { return VISION_PRECISION == 2 ? float(a.n) : 1.f; }
             static __device__ void forward(Args a) {
-                int samples = a.n*Area, tiles = (samples+7)/8, w = warp();
+                int samples = a.n*OutArea, tiles = (samples+7)/8, w = warp();
                 if (w >= (O+15)/16*tiles) return;
                 matrixTile(w/tiles*16, w%tiles*8, 0, I,
                     [&](int o, int i) { return o < O && i < I ? a.w[o*I+i].bits : 0; },
-                    [&](int i, int s) { return i < I && s < samples ? a.x[offset(i, s, I)].bits : 0; },
+                    [&](int i, int s) { return i < I && s < samples ? pixel(a, i, s) : 0; },
                     [&](int o, int s, float v) {
-                        if (o < O && s < samples) a.y[offset(o, s, O)] = v + (Bias ? a.p[I*O+o] : 0.f);
+                        if (o < O && s < samples) a.y[offset<O, OutArea>(o, s)] = v + (Bias ? a.p[I*O+o] : 0.f);
                     });
             }
             static __device__ void backward(Args a) {
-                int samples = a.n*Area, tiles = (samples+7)/8, w = warp();
-                if (w >= (I+15)/16*tiles) return;
+                int samples = a.n*InArea, tiles = (samples+7)/8, w = warp();
+                if (w >= (C+15)/16*tiles) return;
                 float factor = scale(a);
-                matrixTile(w/tiles*16, w%tiles*8, 0, O,
-                    [&](int i, int o) { return i < I && o < O ? a.w[o*I+i].bits : 0; },
-                    [&](int o, int s) { return o < O && s < samples ? Feature::encode(a.dy[offset(o, s, O)]*factor) : 0; },
+                matrixTile(w/tiles*16, w%tiles*8, 0, O*Taps,
+                    [&](int c, int i) { return c < C && i < O*Taps ? a.w[i/Taps*I+c*Taps+i%Taps].bits : 0; },
+                    [&](int i, int s) { return i < O*Taps && s < samples ? adjoint(a, i, s, factor) : 0; },
                     [&](int i, int s, float v) {
-                        if (i < I && s < samples) put<Add>(a.dx, offset(i, s, I), v/factor);
+                        if (i < C && s < samples) put<Add>(a.dx, offset<C, InArea>(i, s), v/factor);
                     });
             }
             static __device__ int chunk(int samples) { return max(256, ((samples-1)/512+1)*16); }
             static __device__ void weights(Args a) {
                 constexpr int Cols = (I+7)/8, Tiles = ((O+15)/16)*Cols;
-                int samples = a.n*Area, span = chunk(samples), w = warp(), split = w/Tiles;
+                int samples = a.n*OutArea, span = chunk(samples), w = warp(), split = w/Tiles;
                 int start = split*span, end = min(start+span, samples);
                 if (start >= end) return;
                 float factor = scale(a);
                 matrixTile(w%Tiles/Cols*16, w%Cols*8, start, end,
-                    [&](int o, int s) { return o < O && s < end ? Feature::encode(a.dy[offset(o, s, O)]*factor) : 0; },
-                    [&](int s, int i) { return i < I && s < end ? a.x[offset(i, s, I)].bits : 0; },
+                    [&](int o, int s) { return o < O && s < end ? Feature::encode(a.dy[offset<O, OutArea>(o, s)]*factor) : 0; },
+                    [&](int s, int i) { return i < I && s < end ? pixel(a, i, s) : 0; },
                     [&](int o, int i, float v) {
                         if (o < O && i < I) a.scratch[split*I*O+o*I+i] = v;
                     });
             }
             static __device__ void finishWeights(Args a) {
                 constexpr int Blocks = (I*O+255)/256;
-                int samples = a.n*Area;
+                int samples = a.n*OutArea;
                 if (Bias && blockIdx.x >= Blocks) {
                     int o = blockIdx.x-Blocks;
                     float db = 0.f;
-                    for (int s = threadIdx.x; s < samples; s += 256) db += a.dy[offset(o, s, O)];
+                    for (int s = threadIdx.x; s < samples; s += 256) db += a.dy[offset<O, OutArea>(o, s)];
                     db = sum(db);
                     if (!threadIdx.x) a.dp[I*O+o] = db;
                     return;
@@ -446,44 +464,44 @@ static class VisionKernels
             }
         };
 
-        template<int C, int Area, bool Add, Op Activation> struct Norm {
-            static __device__ int pos(int j) { return (j/Area*C+blockIdx.x)*Area+j%Area; }
-            static __device__ void forward(Args a) {
-                int c = blockIdx.x, m = a.n*Area;
-                float mean = a.aux[c], var = a.aux[C+c];
-                if (a.training) {
-                    float s = 0.f;
-                    #pragma unroll 4
-                    for (int j = threadIdx.x; j < m; j += 256) s += a.x[pos(j)];
-                    mean = sum(s)/m;
-                    s = 0.f;
-                    #pragma unroll 4
-                    for (int j = threadIdx.x; j < m; j += 256) {
-                        float d = a.x[pos(j)]-mean;
-                        s += d*d;
-                    }
-                    var = sum(s)/m;
-                    if (!threadIdx.x) {
-                        a.aux[c] += a.rate*(mean-a.aux[c]);
-                        a.aux[C+c] += a.rate*(var-a.aux[C+c]);
-                        a.aux[2*C+c] = mean;
-                        a.aux[3*C+c] = rsqrtf(var+1.e-5f);
-                    }
-                }
-                float scale = a.p[c]*rsqrtf(var+1.e-5f), bias = a.p[C+c];
+        template<int C, int Area, int Tile, bool Add, Op Activation> struct Norm {
+            static __device__ int pos(int c, int j) { return (j/Area*C+c)*Area+j%Area; }
+            static __device__ int tileEnd(Args a, int begin) { return begin+min(Tile, a.n*Area-begin); }
+            static __device__ float2 moments(Args a, int c, int begin, int end) {
+                float s = 0.f;
                 #pragma unroll 4
-                for (int j = threadIdx.x; j < m; j += 256) {
-                    int i = pos(j);
+                for (int j = begin+threadIdx.x; j < end; j += 256) s += a.x[pos(c, j)];
+                float mean = sum(s)/(end-begin);
+                s = 0.f;
+                #pragma unroll 4
+                for (int j = begin+threadIdx.x; j < end; j += 256) {
+                    float d = a.x[pos(c, j)]-mean;
+                    s += d*d;
+                }
+                return make_float2(mean, sum(s));
+            }
+            static __device__ void saveStats(Args a, int c, float mean, float var, float inv) {
+                if (!threadIdx.x) {
+                    a.aux[c] += a.rate*(mean-a.aux[c]);
+                    a.aux[C+c] += a.rate*(var-a.aux[C+c]);
+                    a.aux[2*C+c] = mean;
+                    a.aux[3*C+c] = inv;
+                }
+            }
+            static __device__ void apply(Args a, int c, int begin, int end, float mean, float inv) {
+                float scale = a.p[c]*inv, bias = a.p[C+c];
+                #pragma unroll 4
+                for (int j = begin+threadIdx.x; j < end; j += 256) {
+                    int i = pos(c, j);
                     a.y[i] = activate<Activation>((a.x[i]-mean)*scale+bias);
                 }
             }
-            static __device__ void backward(Args a) {
-                int c = blockIdx.x, m = a.n*Area;
+            static __device__ float2 gradient(Args a, int c, int begin, int end) {
                 float mean = a.aux[2*C+c], inv = a.aux[3*C+c], dg = 0.f, db = 0.f;
                 float scale = a.p[c]*inv, bias = a.p[C+c];
                 #pragma unroll 4
-                for (int j = threadIdx.x; j < m; j += 256) {
-                    int i = pos(j);
+                for (int j = begin+threadIdx.x; j < end; j += 256) {
+                    int i = pos(c, j);
                     float g = a.dy[i];
                     if constexpr (Activation != Identity) {
                         float z = (a.x[i]-mean)*scale+bias;
@@ -495,15 +513,85 @@ static class VisionKernels
                     dg += g*(a.x[i]-mean)*inv;
                     db += g;
                 }
-                dg = sum(dg);
-                db = sum(db);
-                if (!threadIdx.x) { a.dp[c] = dg; a.dp[C+c] = db; }
+                float dGamma = sum(dg), dBeta = sum(db);
+                return make_float2(dGamma, dBeta);
+            }
+            static __device__ void propagate(Args a, int c, int begin, int end, float dg, float db) {
+                int m = a.n*Area;
+                float mean = a.aux[2*C+c], inv = a.aux[3*C+c], scale = a.p[c]*inv;
                 #pragma unroll 4
-                for (int j = threadIdx.x; j < m; j += 256) {
-                    int i = pos(j);
+                for (int j = begin+threadIdx.x; j < end; j += 256) {
+                    int i = pos(c, j);
                     float dx = scale*(a.dy[i]-(db+(a.x[i]-mean)*inv*dg)/m);
                     put<Add>(a.dx, i, dx);
                 }
+            }
+            static __device__ void forward(Args a) {
+                int c = blockIdx.x, m = a.n*Area;
+                float mean = a.aux[c], inv;
+                if (a.training) {
+                    float2 stats = moments(a, c, 0, m);
+                    mean = stats.x;
+                    float var = stats.y/m;
+                    inv = rsqrtf(var+1.e-5f);
+                    saveStats(a, c, mean, var, inv);
+                } else {
+                    inv = rsqrtf(a.aux[C+c]+1.e-5f);
+                }
+                apply(a, c, 0, m, mean, inv);
+            }
+            static __device__ void backward(Args a) {
+                int c = blockIdx.x, m = a.n*Area;
+                float2 g = gradient(a, c, 0, m);
+                if (!threadIdx.x) { a.dp[c] = g.x; a.dp[C+c] = g.y; }
+                propagate(a, c, 0, m, g.x, g.y);
+            }
+            static __device__ void forwardPartial(Args a) {
+                int c = blockIdx.x/a.count, begin = blockIdx.x%a.count*Tile;
+                float2 stats = moments(a, c, begin, tileEnd(a, begin));
+                if (!threadIdx.x) ((float2*)a.scratch)[blockIdx.x] = stats;
+            }
+            static __device__ void forwardStats(Args a) {
+                int c = blockIdx.x, m = a.n*Area;
+                const float2 *partial = (const float2*)a.scratch+c*a.count;
+                float s = 0.f;
+                for (int t = threadIdx.x; t < a.count; t += 256) s += partial[t].x*min(Tile, m-t*Tile);
+                float mean = sum(s)/m;
+                // Merge centered moments in a fixed order, including the shorter final tile.
+                s = 0.f;
+                for (int t = threadIdx.x; t < a.count; t += 256) {
+                    float2 p = partial[t];
+                    float d = p.x-mean;
+                    s += p.y+d*d*min(Tile, m-t*Tile);
+                }
+                float var = sum(s)/m;
+                saveStats(a, c, mean, var, rsqrtf(var+1.e-5f));
+            }
+            static __device__ void forwardApply(Args a) {
+                int c = blockIdx.x/a.count, begin = blockIdx.x%a.count*Tile;
+                apply(a, c, begin, tileEnd(a, begin), a.aux[2*C+c], a.aux[3*C+c]);
+            }
+            static __device__ void backwardPartial(Args a) {
+                int c = blockIdx.x/a.count, begin = blockIdx.x%a.count*Tile;
+                float2 g = gradient(a, c, begin, tileEnd(a, begin));
+                if (!threadIdx.x) ((float2*)a.scratch)[blockIdx.x] = g;
+            }
+            static __device__ void backwardStats(Args a) {
+                int c = blockIdx.x;
+                const float2 *partial = (const float2*)a.scratch+c*a.count;
+                float dg = 0.f, db = 0.f;
+                for (int t = threadIdx.x; t < a.count; t += 256) {
+                    float2 p = partial[t];
+                    dg += p.x;
+                    db += p.y;
+                }
+                dg = sum(dg);
+                db = sum(db);
+                if (!threadIdx.x) { a.dp[c] = dg; a.dp[C+c] = db; }
+            }
+            static __device__ void backwardApply(Args a) {
+                int c = blockIdx.x/a.count, begin = blockIdx.x%a.count*Tile;
+                propagate(a, c, begin, tileEnd(a, begin), a.dp[c], a.dp[C+c]);
             }
         };
 

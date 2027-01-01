@@ -18,7 +18,7 @@ public enum VisionLoss
 
 /// <summary>Storage precision for feature maps and the operand format of eligible Tensor Core layers.</summary>
 /// <remarks>Gradients, reductions, master weights and optimizer state remain FP32. Eligible dense
-/// and pointwise convolutions use 16-bit Tensor Core operands; other layers retain FP32 arithmetic.
+/// and ungrouped convolutions use 16-bit Tensor Core operands; other layers retain FP32 arithmetic.
 /// Mixed precision requires CUDA compute capability 8.0 or later. FP16 does not use dynamic loss scaling. See
 /// <see href="https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma"/>.</remarks>
 public enum VisionPrecision
@@ -63,7 +63,7 @@ public sealed partial class VisionTrainer : IDisposable
     readonly CUcontext _context;
     readonly CUstream _stream;
     readonly CUmodule _module;
-    readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats, _computeWeights, _tensorScratch;
+    readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats, _computeWeights, _scratch;
     readonly CUdeviceptr _control, _targets, _mask, _metrics;
     readonly IntPtr _hostLabels, _hostResult;
     IntPtr _hostImages;
@@ -135,7 +135,7 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new NotSupportedException("16-bit vision training requires CUDA compute capability 8.0 or later.");
         }
-        var binary = Compile(_plan.Source(), arch);
+        var binary = Compile(_plan.Source(batchSize), arch);
         cuCtxCreate_v2(out _context, CUctx_flags.CU_CTX_SCHED_AUTO, device).Ok();
         try
         {
@@ -143,7 +143,7 @@ public sealed partial class VisionTrainer : IDisposable
             cuModuleLoadData(out _module, binary).Ok();
             _parameters = Allocate(ParameterCount);
             _computeWeights = _plan.UsesTensorCores ? Allocate(ParameterCount, sizeof(ushort)) : default;
-            _tensorScratch = Allocate(_plan.Steps.Max(s => s.Tensor ? s.TensorScratch(batchSize) : 0));
+            _scratch = Allocate(_plan.Steps.Max(s => s.ScratchSize(batchSize)));
             _gradients = Allocate(ParameterCount);
             _optimizerState = Allocate(OptimizerStateSize);
             _stats = Allocate(checked(2 * _plan.StatCount));
@@ -230,8 +230,8 @@ public sealed partial class VisionTrainer : IDisposable
             if (step.Tensor)
             {
                 a.W = new(_computeWeights.Value + (nint)step.ParameterOffset * sizeof(ushort));
-                a.Scratch = _tensorScratch;
             }
+            a.Scratch = _scratch;
             a.DP = Offset(_gradients, step.ParameterOffset);
             if (step.Output.Op == Operation.MaxPool)
             {

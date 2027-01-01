@@ -121,6 +121,10 @@ public sealed partial class VisionTrainer
                 Launch("classifier", n, head);
                 continue;
             }
+            if (train && LaunchSplitNorm(i, step, a, "nf"))
+            {
+                continue;
+            }
             var blocks = step.Layer.Op switch
             {
                 _ when step.Tensor => Blocks(step.TensorForwardWarps(n), 8),
@@ -158,7 +162,7 @@ public sealed partial class VisionTrainer
                 var step = _plan.Steps[i];
                 var l = step.Layer;
                 var headHandled = classifier && i == _args.Length - 1;
-                if (!headHandled && step.NeedsBackward)
+                if (!headHandled && step.NeedsBackward && !LaunchSplitNorm(i, step, _args[i], "nb"))
                 {
                     var blocks = l.Op switch
                     {
@@ -190,6 +194,21 @@ public sealed partial class VisionTrainer
             });
         }
         cuMemcpyDtoHAsync_v2(result, _metrics, Bytes(2 * n), _stream).Ok();
+
+        bool LaunchSplitNorm(int i, VisionPlan.Step step, Args args, string prefix)
+        {
+            var tiles = step.Layer.Op == Operation.BatchNorm ? step.NormTiles(n) : 1;
+            if (tiles == 1)
+            {
+                return false;
+            }
+            var channels = step.Layer.Channels;
+            args.Count = tiles;
+            Launch($"{prefix}_part{i}", channels * tiles, args);
+            Launch($"{prefix}_stats{i}", channels, args);
+            Launch($"{prefix}_apply{i}", channels * tiles, args);
+            return true;
+        }
 
         static int Blocks(int count, int width = 256) => 1 + (count - 1) / width;
         void Launch(string name, int blocks, Args args)

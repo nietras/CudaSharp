@@ -34,7 +34,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         or SGD/Nesterov momentum) from 0.95 to 0.85 and back. Otherwise uses warmup and cosine decay.
         Weight decay defaults to zero (decoupled for AdamW, L2 penalty for SGD and Nesterov).
         --precision defaults to fp32. bf16 and fp16 store feature maps in 16 bits and use Tensor Cores
-        for eligible dense and pointwise convolutions, with FP32 gradients, reductions and optimizer state.
+        for eligible dense and ungrouped convolutions, with FP32 gradients, reductions and optimizer state.
         Defaults: compact (MNIST), fashion, airbench (CIFAR-10), resnet (CIFAR-100/Tiny), mobile (ImageNet).
         --bit1 thresholds pixels at 128. --fashion selects Fashion-MNIST and implies --train.
         --seed (default 42) controls initialization, shuffle, augmentation and dropout. Training is deterministic

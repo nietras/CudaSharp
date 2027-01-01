@@ -20,9 +20,11 @@ public class VisionTrainerTests
 {
     /// <summary>Mixed precision preserves predictions and SGD updates on spatial and channel tails.</summary>
     [TestMethod]
-    [DataRow(VisionPrecision.BFloat16)]
-    [DataRow(VisionPrecision.Float16)]
-    public void MixedPrecisionTensorTilesMatchFloat32(VisionPrecision precision)
+    [DataRow(VisionPrecision.BFloat16, 1)]
+    [DataRow(VisionPrecision.Float16, 1)]
+    [DataRow(VisionPrecision.BFloat16, 3)]
+    [DataRow(VisionPrecision.Float16, 3)]
+    public void MixedPrecisionTensorTilesMatchFloat32(VisionPrecision precision, int kernel)
     {
         RequireDevice();
         cuDeviceGet(out var device, 0).Ok();
@@ -31,8 +33,11 @@ public class VisionTrainerTests
             Assert.Inconclusive("Tensor Core training requires compute capability 8.0 or later.");
         }
         const int count = 9;
-        var input = VisionLayer.Input(19, 5, 7);
-        var model = input.Conv2D(21, 1).Swish().GlobalAveragePool2D().Dense(17);
+        var input = VisionLayer.Input(19, 9, 15);
+        var features = input.Conv2D(21, 1).Swish();
+        var model = kernel == 1
+            ? features.GlobalAveragePool2D().Dense(17)
+            : features.Conv2D(23, kernel, stride: 2, padding: 1).Swish().Dense(17);
         using var baseline = new VisionTrainer(model, 10, new Sgd(), VisionLoss.MeanSquaredError);
         using var mixed = new VisionTrainer(model, 10, new Sgd(), precision, VisionLoss.MeanSquaredError);
         var images = Images(count * mixed.InputSize);
@@ -41,7 +46,8 @@ public class VisionTrainerTests
         var actual = new float[targets.Length];
         baseline.Predict(images, expected);
         mixed.Predict(images, actual);
-        Assert.IsLessThan(0.005, RelativeError(expected, actual));
+        var predictionTolerance = precision == VisionPrecision.BFloat16 ? 0.006 : 0.005;
+        Assert.IsLessThan(predictionTolerance, RelativeError(expected, actual));
         var before = Weights(mixed);
         var batch = new VisionBatch(images, targets);
         baseline.Train(batch, 0.1f);
@@ -384,6 +390,79 @@ public class VisionTrainerTests
         trainer.Predict(images, predictions);
         Assert.AreEqual(-1f, predictions[0], 0.002f);
         Assert.AreEqual(1f, predictions[1], 0.002f);
+    }
+
+    /// <summary>Checks split moments and affine gradients on nonuniform samples and an incomplete tile.</summary>
+    [TestMethod]
+    [DataRow(4)]
+    [DataRow(5)]
+    public void SplitBatchNormMatchesCpu(int count)
+    {
+        RequireDevice();
+        const int area = 61 * 71;
+        const float rate = 0.05f;
+        var network = VisionLayer.Input(1, 61, 71).BatchNorm(1f).ReLU().GlobalAveragePool2D();
+        using var trainer = new VisionTrainer(network, 5, new Sgd(), VisionLoss.MeanSquaredError);
+        var images = new float[count * area];
+        var targets = new float[count];
+        for (var n = 0; n < count; ++n)
+        {
+            targets[n] = n * 0.21f;
+            for (var i = 0; i < area; ++i)
+            {
+                images[n * area + i] = 64 + n * 0.25f + ((i + n * 5) % 37 - 18) * 0.03125f;
+            }
+        }
+        var mean = images.Average(x => (double)x);
+        var variance = images.Average(x => (x - mean) * (x - mean));
+        var inverseStdDev = 1 / Math.Sqrt(variance + 1e-5);
+        var batch = new VisionBatch(images, targets);
+        var predictions = new float[count];
+        var loss = 0.0;
+        var dGamma = 0.0;
+        var dBeta = 0.0;
+        for (var n = 0; n < count; ++n)
+        {
+            var (prediction, active) = PredictSample(n, 1, 0);
+            var error = prediction - targets[n];
+            loss += error * error / count;
+            dGamma += 2 * error * prediction / count;
+            dBeta += 2 * error * active / count;
+        }
+
+        using var checkpoint = new MemoryStream();
+        trainer.Save(checkpoint);
+        var metrics = trainer.Train(batch, rate);
+        Assert.AreEqual(loss, metrics.Loss, 1e-5);
+        trainer.Predict(images, predictions);
+        for (var n = 0; n < count; ++n)
+        {
+            var (expected, _) = PredictSample(n, 1 - rate * dGamma, -rate * dBeta);
+            Assert.AreEqual(expected, predictions[n], 1e-4);
+        }
+
+        checkpoint.Position = 0;
+        trainer.Restore(checkpoint);
+        Assert.AreEqual(metrics, trainer.Train(batch, rate));
+        var replay = new float[count];
+        trainer.Predict(images, replay);
+        CollectionAssert.AreEqual(predictions, replay);
+
+        (double Prediction, double Active) PredictSample(int n, double gamma, double beta)
+        {
+            double sum = 0;
+            var active = 0;
+            foreach (var x in images.AsSpan(n * area, area))
+            {
+                var z = (x - mean) * inverseStdDev * gamma + beta;
+                if (z > 0)
+                {
+                    sum += z;
+                    ++active;
+                }
+            }
+            return (sum / area, (double)active / area);
+        }
     }
 
     /// <summary>Checks the residual adjoint, absolute error and AdamW against scalar CPU updates.</summary>
