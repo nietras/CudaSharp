@@ -150,13 +150,24 @@ public static class Layers
     /// <summary>Builds a classifier with one logit per class. The returned trainer owns its device resources.</summary>
     public static VisionTrainer Compile(this VisionModule model, ImageDataset dataset, int batchSize,
         int seed = 42, int deviceOrdinal = 0, bool fuse = true) =>
-        model.Compile(dataset, batchSize, AdamW.Default, seed, deviceOrdinal, fuse);
+        model.Compile(dataset, batchSize, AdamW.Default, VisionPrecision.Float32, seed, deviceOrdinal, fuse);
+
+    /// <summary>Builds a classifier with default AdamW and the specified feature precision.</summary>
+    public static VisionTrainer Compile(this VisionModule model, ImageDataset dataset, int batchSize,
+        VisionPrecision precision, int seed = 42, int deviceOrdinal = 0, bool fuse = true) =>
+        model.Compile(dataset, batchSize, AdamW.Default, precision, seed, deviceOrdinal, fuse);
 
     /// <summary>Compiles a classifier and a chosen optimizer, inferring the input shape without reading samples.</summary>
     public static VisionTrainer Compile(this VisionModule model, ImageDataset dataset, int batchSize,
-        Optimizer optimizer, int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+        Optimizer optimizer, int seed = 42, int deviceOrdinal = 0, bool fuse = true) =>
+        model.Compile(dataset, batchSize, optimizer, VisionPrecision.Float32, seed, deviceOrdinal, fuse);
+
+    /// <summary>Compiles a classifier with the specified optimizer and feature precision.</summary>
+    public static VisionTrainer Compile(this VisionModule model, ImageDataset dataset, int batchSize,
+        Optimizer optimizer, VisionPrecision precision, int seed = 42, int deviceOrdinal = 0, bool fuse = true)
     {
         var output = model.Bind(dataset);
-        return new VisionTrainer(output, batchSize, optimizer, seed: seed, deviceOrdinal: deviceOrdinal, fuse: fuse);
+        return new VisionTrainer(output, batchSize, optimizer, precision, seed: seed, deviceOrdinal: deviceOrdinal,
+            fuse: fuse);
     }
 }

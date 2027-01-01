@@ -89,12 +89,17 @@ public sealed partial class VisionTrainer
         }
         else
         {
-            cuMemcpyHtoDAsync_v2(_args[0].Y, _hostImages, Bytes(n * InputSize), _stream).Ok();
+            cuMemcpyHtoDAsync_v2(_args[0].Y, _hostImages, (nuint)(n * InputSize) * (nuint)FeatureBytes, _stream).Ok();
             if (mode != Mode.Predict)
             {
                 var labelCount = (_plan.Loss == VisionLoss.CrossEntropy ? 0 : _capacity * OutputSize) + n * OutputSize;
                 cuMemcpyHtoDAsync_v2(_control, _hostLabels, Bytes(ControlSize + labelCount), _stream).Ok();
             }
+        }
+        if (_computeWeights != default)
+        {
+            var weights = new Args { Count = ParameterCount, P = _parameters, W = _computeWeights };
+            Launch("cast_weights", Blocks(ParameterCount), weights);
         }
         for (var i = 0; i < _args.Length; ++i)
         {
@@ -118,6 +123,7 @@ public sealed partial class VisionTrainer
             }
             var blocks = step.Layer.Op switch
             {
+                _ when step.Tensor => Blocks(step.TensorForwardWarps(n), 8),
                 Operation.BatchNorm => step.Layer.Channels,
                 Operation.Dense => Blocks(a.Count, 8),
                 Operation.Conv => Blocks(a.Count / step.OutputTile),
@@ -128,7 +134,7 @@ public sealed partial class VisionTrainer
         var output = _args[^1];
         if (mode == Mode.Predict)
         {
-            cuMemcpyDtoHAsync_v2(_hostResult, output.Y, Bytes(output.Count), _stream).Ok();
+            cuMemcpyDtoHAsync_v2(_hostResult, output.Y, (nuint)output.Count * (nuint)FeatureBytes, _stream).Ok();
             return;
         }
         if (!classifier)
@@ -156,6 +162,7 @@ public sealed partial class VisionTrainer
                 {
                     var blocks = l.Op switch
                     {
+                        _ when step.Tensor => Blocks(step.TensorBackwardWarps(n), 8),
                         Operation.BatchNorm => l.Channels,
                         Operation.Concat => Blocks(Math.Max(_args[step.Source].Count, _args[step.Skip].Count)),
                         _ => Blocks(_args[step.Source].Count / step.InputTile)
@@ -164,8 +171,13 @@ public sealed partial class VisionTrainer
                 }
                 if (l.Op is Operation.Conv or Operation.Dense)
                 {
-                    var blocks = l.Op == Operation.Conv ? step.WeightBlocks : Blocks(l.ParameterCount);
+                    var blocks = step.Tensor ? Blocks(step.TensorWeightWarps(n), 8) :
+                        l.Op == Operation.Conv ? step.WeightBlocks : Blocks(l.ParameterCount);
                     Launch($"w{i}", blocks, _args[i]);
+                    if (step.Tensor)
+                    {
+                        Launch($"dw{i}", Blocks(l.WeightCount) + l.ParameterCount - l.WeightCount, _args[i]);
+                    }
                 }
             }
             Launch("update", Blocks(ParameterCount), new Args

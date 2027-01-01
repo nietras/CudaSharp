@@ -22,13 +22,14 @@ public partial class Program
         var loaded = Stopwatch.GetTimestamp();
         var train = data.Train;
         var model = options.Model.Build(data.Classes);
-        using var trainer = model.Compile(train, options.BatchSize, options.Optimizer, seed: options.Seed, fuse: options.Fuse);
+        using var trainer = model.Compile(train, options.BatchSize, options.Optimizer,
+            seed: options.Seed, fuse: options.Fuse, precision: options.Precision);
         var compiled = Stopwatch.GetTimestamp();
         var training = new ImageTraining(trainer, train);
         var prepared = Stopwatch.GetTimestamp();
         var fit = options.Fit;
         Console.WriteLine($"{data.Name} {options.Model.Name} {train.Format}, {trainer.ParameterCount:N0} parameters, " +
-            $"batch {options.BatchSize}, fusion {options.Fuse}, {options.Optimizer}, " +
+            $"batch {options.BatchSize}, {trainer.Precision}, fusion {options.Fuse}, {options.Optimizer}, " +
             $"peak LR {fit.PeakRate}, decay {fit.WeightDecay}, seed {trainer.Seed}");
         if (options.OneCycle)
         {

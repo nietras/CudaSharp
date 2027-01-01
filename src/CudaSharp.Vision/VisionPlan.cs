@@ -11,7 +11,7 @@ namespace CudaSharp.Vision;
 sealed class VisionPlan
 {
     internal sealed record Step(VisionLayer Layer, VisionLayer Output, int Source, int Skip,
-        int ParameterOffset, int StatOffset)
+        int ParameterOffset, int StatOffset, bool Tensor)
     {
         public bool Fused => Layer != Output;
         public bool NeedsBackward => Source != 0 || Skip >= 0 || Layer.Op == Operation.BatchNorm;
@@ -32,6 +32,19 @@ sealed class VisionPlan
         }
 
         public int WeightBlocks => Layer.WeightCount / InputTile + (Layer.ParameterCount - Layer.WeightCount);
+        public int Area => Output.Height * Output.Width;
+        public int TensorForwardWarps(int n) => Tiles(Output.Channels, 16) * Tiles(n * Area, 8);
+        public int TensorBackwardWarps(int n) => Tiles(Layer.Source!.Channels, 16) * Tiles(n * Area, 8);
+        public int TensorWeightWarps(int n)
+        {
+            var samples = n * Area;
+            var chunk = Math.Max(256, Tiles(samples, 512) * 16);
+            return Tiles(samples, chunk) * Tiles(Output.Channels, 16) * Tiles(Layer.Source!.Channels, 8);
+        }
+
+        public int TensorScratch(int n) => checked(Math.Min(32, Tiles(n * Area, 256)) * Layer.WeightCount);
+
+        static int Tiles(int count, int width) => 1 + (count - 1) / width;
     }
 
     public VisionPlan(VisionLayer output, bool fuse, VisionLoss loss)
@@ -39,13 +52,20 @@ sealed class VisionPlan
     {
     }
 
-    public VisionPlan(VisionLayer output, bool fuse, VisionLoss loss, Optimizer optimizer)
+    public VisionPlan(VisionLayer output, bool fuse, VisionLoss loss, Optimizer optimizer,
+        VisionPrecision precision = VisionPrecision.Float32)
     {
         ArgumentNullException.ThrowIfNull(optimizer);
+        if (!Enum.IsDefined(precision))
+        {
+            throw new ArgumentOutOfRangeException(nameof(precision));
+        }
+        Precision = precision;
         Optimizer = optimizer;
         Loss = loss;
         Layers = output.TopologicalOrder();
-        FuseClassifier = fuse && output.Op == Operation.Dense && output.Elements <= 32 && loss == VisionLoss.CrossEntropy;
+        FuseClassifier = precision == VisionPrecision.Float32 && fuse && output.Op == Operation.Dense &&
+            output.Elements <= 32 && loss == VisionLoss.CrossEntropy;
         var uses = Layers.ToDictionary(l => l, _ => 0);
         foreach (var layer in Layers)
         {
@@ -84,9 +104,13 @@ sealed class VisionPlan
                 }
             }
             var last = Layers[i];
+            var tensor = precision != VisionPrecision.Float32 && layer == last && layer.Channels >= 16 &&
+                (layer.Op == Operation.Dense && layer.FanIn >= 16 ||
+                 layer is { Op: Operation.Conv, KernelWidth: 1, Stride: 1, Padding: 0, Groups: 1 } &&
+                 layer.Source!.Channels >= 16);
             indices.Add(last, steps.Count);
             steps.Add(new(layer, last, layer.Source == null ? -1 : indices[layer.Source],
-                layer.Skip == null ? -1 : indices[layer.Skip], ParameterCount, StatCount));
+                layer.Skip == null ? -1 : indices[layer.Skip], ParameterCount, StatCount, tensor));
             ParameterCount = checked(ParameterCount + layer.ParameterCount);
             if (layer.Op == Operation.BatchNorm)
             {
@@ -103,10 +127,12 @@ sealed class VisionPlan
     public VisionLayer[] Layers { get; }
     public Step[] Steps { get; }
     public VisionLoss Loss { get; }
+    public VisionPrecision Precision { get; }
     public Optimizer Optimizer { get; }
     public int ParameterCount { get; }
     public int StatCount { get; }
     public bool FuseClassifier { get; }
+    public bool UsesTensorCores => Steps.Any(s => s.Tensor);
 
     // A chain needs only two adjoint buffers. A skip edge keeps its destination live
     // until all branches have contributed and the producer has run backward.
@@ -143,7 +169,13 @@ sealed class VisionPlan
 
     public string Source()
     {
-        var code = new StringBuilder(VisionKernels.Source);
+        var code = new StringBuilder();
+        code.AppendLine(CultureInfo.InvariantCulture, $"#define VISION_PRECISION {(int)Precision}");
+        code.AppendLine(VisionKernels.Source);
+        if (UsesTensorCores)
+        {
+            Kernel("cast_weights", "castWeights(a)");
+        }
         var input = Layers[0];
         Kernel("decode", $"decodeImpl<{input.Channels},{input.Height},{input.Width}>(a)");
         // Reverse execution order: the first writer overwrites, subsequent residual paths accumulate.
@@ -159,6 +191,7 @@ sealed class VisionPlan
             var add = written.Add(step.Source) ? 0 : 1;
             var op = l.Op switch
             {
+                _ when step.Tensor => $"TensorAffine<{l.FanIn},{y.Channels},{step.Area},{bias},{add}>",
                 Operation.Conv => $"Conv<{x.Channels},{x.Height},{x.Width},{y.Channels},{y.Height},{y.Width}," +
                     $"{l.KernelWidth},{l.Stride},{l.Padding},{l.Groups},{bias},{(step.Fused ? 2 : 1)}," +
                     $"{(step.Fused && y.Source == l ? 0 : 1)},{add},{step.InputTile},{step.OutputTile}>",
@@ -183,6 +216,10 @@ sealed class VisionPlan
             if (l.Op is Operation.Dense or Operation.Conv)
             {
                 Kernel($"w{i}", $"L{i}::weights(a)");
+                if (step.Tensor)
+                {
+                    Kernel($"dw{i}", $"L{i}::finishWeights(a)");
+                }
             }
         }
         var outputs = Layers[^1].Channels;

@@ -8,6 +8,18 @@ namespace CudaSharp.Mnist.Test;
 [TestClass]
 public sealed class TrainingOptionsTests
 {
+    /// <summary>Precision is independent of the selected dataset and model.</summary>
+    [TestMethod]
+    [DataRow("fp32", VisionPrecision.Float32)]
+    [DataRow("bf16", VisionPrecision.BFloat16)]
+    [DataRow("fp16", VisionPrecision.Float16)]
+    public void ConfiguresPrecision(string value, VisionPrecision precision)
+    {
+        var options = TrainingOptions.Parse(["--precision", value]);
+        Assert.AreEqual(precision, options.Precision);
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--precision", "fp8"]));
+    }
+
     /// <summary>Model selection must not consume a benchmark's test labels.</summary>
     [TestMethod]
     [DataRow("mnist")]

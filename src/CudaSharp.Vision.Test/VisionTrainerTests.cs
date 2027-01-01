@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -17,6 +18,75 @@ namespace CudaSharp.Vision.Test;
 [TestClass]
 public class VisionTrainerTests
 {
+    /// <summary>Mixed precision preserves predictions and SGD updates on spatial and channel tails.</summary>
+    [TestMethod]
+    [DataRow(VisionPrecision.BFloat16)]
+    [DataRow(VisionPrecision.Float16)]
+    public void MixedPrecisionTensorTilesMatchFloat32(VisionPrecision precision)
+    {
+        RequireDevice();
+        cuDeviceGet(out var device, 0).Ok();
+        if (device.GetArchitecture() < 80)
+        {
+            Assert.Inconclusive("Tensor Core training requires compute capability 8.0 or later.");
+        }
+        const int count = 9;
+        var input = VisionLayer.Input(19, 5, 7);
+        var model = input.Conv2D(21, 1).Swish().GlobalAveragePool2D().Dense(17);
+        using var baseline = new VisionTrainer(model, 10, new Sgd(), VisionLoss.MeanSquaredError);
+        using var mixed = new VisionTrainer(model, 10, new Sgd(), precision, VisionLoss.MeanSquaredError);
+        var images = Images(count * mixed.InputSize);
+        var targets = Images(count * mixed.OutputSize);
+        var expected = new float[targets.Length];
+        var actual = new float[targets.Length];
+        baseline.Predict(images, expected);
+        mixed.Predict(images, actual);
+        Assert.IsLessThan(0.005, RelativeError(expected, actual));
+        var before = Weights(mixed);
+        var batch = new VisionBatch(images, targets);
+        baseline.Train(batch, 0.1f);
+        mixed.Train(batch, 0.1f);
+        var expectedUpdate = Weights(baseline);
+        var actualUpdate = Weights(mixed);
+        for (var i = 0; i < before.Length; ++i)
+        {
+            expectedUpdate[i] -= before[i];
+            actualUpdate[i] -= before[i];
+        }
+        Assert.IsLessThan(0.03, RelativeError(expectedUpdate, actualUpdate));
+        using var checkpoint = new MemoryStream();
+        mixed.Save(checkpoint);
+        mixed.Predict(images, expected);
+        mixed.Train(batch, 0.1f);
+        var trained = Weights(mixed);
+        checkpoint.Position = 0;
+        mixed.Restore(checkpoint);
+        mixed.Predict(images, actual);
+        CollectionAssert.AreEqual(expected, actual);
+        mixed.Train(batch, 0.1f);
+        CollectionAssert.AreEqual(trained, Weights(mixed));
+
+        static float[] Weights(VisionTrainer trainer)
+        {
+            using var state = new MemoryStream();
+            trainer.Save(state);
+            var bytes = state.ToArray();
+            return MemoryMarshal.Cast<byte, float>(bytes.AsSpan(^(trainer.ParameterCount * sizeof(float)))).ToArray();
+        }
+
+        static double RelativeError(float[] expected, float[] actual)
+        {
+            double error = 0, scale = 0;
+            for (var i = 0; i < expected.Length; ++i)
+            {
+                var difference = expected[i] - actual[i];
+                error += difference * difference;
+                scale += expected[i] * expected[i];
+            }
+            return Math.Sqrt(error / scale);
+        }
+    }
+
     /// <summary>Trains a composed model and restores it into its equivalent fluent graph for inference.</summary>
     [TestMethod]
     public void ComposedClassifierRoundTripsThroughFluentGraph()
@@ -473,24 +543,35 @@ public class VisionTrainerTests
 
     /// <summary>Checks bit packing, interleaved channel order, double-buffer reuse and tail weighting.</summary>
     [TestMethod]
-    [DataRow(ImageFormat.Bit1)]
-    [DataRow(ImageFormat.Planar8)]
-    [DataRow(ImageFormat.Bgr24)]
-    public void StreamedImagesMatchFloatTraining(ImageFormat format)
+    [DataRow(ImageFormat.Bit1, VisionPrecision.Float32)]
+    [DataRow(ImageFormat.Planar8, VisionPrecision.Float32)]
+    [DataRow(ImageFormat.Bgr24, VisionPrecision.Float32)]
+    [DataRow(ImageFormat.Bgr24, VisionPrecision.BFloat16)]
+    [DataRow(ImageFormat.Bgr24, VisionPrecision.Float16)]
+    public void StreamedImagesMatchFloatTraining(ImageFormat format, VisionPrecision precision)
     {
         RequireDevice();
+        if (precision != VisionPrecision.Float32)
+        {
+            cuDeviceGet(out var device, 0).Ok();
+            if (device.GetArchitecture() < 80)
+            {
+                Assert.Inconclusive("Tensor Core training requires compute capability 8.0 or later.");
+            }
+        }
         const int pixels = 3 * 5;
         const int size = 3 * pixels;
         const int samples = 11;
         const int capacity = 3;
+        var outputs = precision == VisionPrecision.Float32 ? 4 : 17;
         var stride = format == ImageFormat.Bit1 ? (size + 7) / 8 : size;
         var bytes = new byte[samples * stride];
         new Random(71).NextBytes(bytes);
         var images = new float[samples * size];
-        var targets = new float[samples * 4];
+        var targets = new float[samples * outputs];
         for (var n = 0; n < samples; ++n)
         {
-            targets[n * 4 + n % 4] = 1;
+            targets[n * outputs + n % outputs] = 1;
             for (var i = 0; i < size; ++i)
             {
                 var offset = n * stride;
@@ -502,16 +583,17 @@ public class VisionTrainerTests
                 };
             }
         }
-        var net = VisionLayer.Input(3, 3, 5).Dense(4);
-        using var streamed = new VisionTrainer(net, capacity);
-        using var reference = new VisionTrainer(net, capacity);
+        var net = VisionLayer.Input(3, 3, 5).Dense(outputs);
+        using var streamed = new VisionTrainer(net, capacity, precision: precision);
+        using var reference = new VisionTrainer(net, capacity, precision: precision);
         streamed.PrepareImages(format, samples % capacity);
         var metrics = streamed.TrainImages(Batches(), format, Rate);
         double loss = 0;
         for (var i = 0; i < samples; i += capacity)
         {
             var count = Math.Min(capacity, samples - i);
-            var batch = new VisionBatch(images.AsMemory(i * size, count * size), targets.AsMemory(i * 4, count * 4));
+            var batch = new VisionBatch(images.AsMemory(i * size, count * size),
+                targets.AsMemory(i * outputs, count * outputs));
             loss += reference.Train(batch, Rate(reference.Updates)).Loss * count;
         }
         Assert.AreEqual(samples, metrics.Samples);
@@ -519,13 +601,13 @@ public class VisionTrainerTests
         var evaluation = streamed.EvaluateImages(Batches(), format);
         Assert.AreEqual(samples, evaluation.Samples);
         Assert.AreEqual(4, streamed.Updates);
-        var actual = new float[samples * 4];
+        var actual = new float[samples * outputs];
         var expected = new float[actual.Length];
         streamed.PredictImages(bytes, format, actual);
         for (var i = 0; i < samples; i += capacity)
         {
             var count = Math.Min(capacity, samples - i);
-            reference.Predict(images.AsSpan(i * size, count * size), expected.AsSpan(i * 4, count * 4));
+            reference.Predict(images.AsSpan(i * size, count * size), expected.AsSpan(i * outputs, count * outputs));
         }
         for (var i = 0; i < actual.Length; ++i)
         {
@@ -544,7 +626,7 @@ public class VisionTrainerTests
                 bytes.AsSpan(i * stride, count * stride).CopyTo(buffer);
                 for (var j = 0; j < count; ++j)
                 {
-                    labels[j] = (i + j) % 4;
+                    labels[j] = (i + j) % outputs;
                 }
                 yield return new(buffer.AsMemory(0, count * stride), labels.AsMemory(0, count));
             }

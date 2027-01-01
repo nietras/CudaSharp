@@ -16,6 +16,21 @@ public enum VisionLoss
     CrossEntropy, MeanSquaredError, MeanAbsoluteError
 }
 
+/// <summary>Storage precision for feature maps and the operand format of eligible Tensor Core layers.</summary>
+/// <remarks>Gradients, reductions, master weights and optimizer state remain FP32. Eligible dense
+/// and pointwise convolutions use 16-bit Tensor Core operands; other layers retain FP32 arithmetic.
+/// Mixed precision requires CUDA compute capability 8.0 or later. FP16 does not use dynamic loss scaling. See
+/// <see href="https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma"/>.</remarks>
+public enum VisionPrecision
+{
+    /// <summary>32-bit floating-point feature maps and arithmetic.</summary>
+    Float32,
+    /// <summary>16-bit feature maps with an 8-bit exponent.</summary>
+    BFloat16,
+    /// <summary>16-bit feature maps with a 5-bit exponent.</summary>
+    Float16
+}
+
 /// <summary>Contiguous NCHW images, sample-major target vectors and optional nonnegative target weights.</summary>
 /// <remarks>Regression weights are normalized per sample. For classification, the mask weights the
 /// target distribution before normalization, not the predicted logits. Samples with no remaining
@@ -38,7 +53,7 @@ public readonly record struct VisionEpoch(int Epoch, VisionMetrics Training, Vis
     public bool HasValidation => Validation.Samples != 0;
 }
 
-/// <summary>Single-caller FP32 trainer with reusable device buffers and shape-specialized CUDA graphs.</summary>
+/// <summary>Single-caller trainer with reusable device buffers and shape-specialized CUDA graphs.</summary>
 /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.
 /// Supply the same preprocessing for training, prediction and ONNX inference.</remarks>
 public sealed partial class VisionTrainer : IDisposable
@@ -48,7 +63,7 @@ public sealed partial class VisionTrainer : IDisposable
     readonly CUcontext _context;
     readonly CUstream _stream;
     readonly CUmodule _module;
-    readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats;
+    readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats, _computeWeights, _tensorScratch;
     readonly CUdeviceptr _control, _targets, _mask, _metrics;
     readonly IntPtr _hostLabels, _hostResult;
     IntPtr _hostImages;
@@ -70,7 +85,7 @@ public sealed partial class VisionTrainer : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct Args
     {
-        public CUdeviceptr X, Y, DX, DY, P, DP, Aux, Skip, DSkip, Control;
+        public CUdeviceptr X, Y, DX, DY, P, DP, Aux, Skip, DSkip, Control, W, Scratch;
         public int N, Count;
         public float Rate;
         public int Salt, Training;
@@ -79,13 +94,27 @@ public sealed partial class VisionTrainer : IDisposable
     /// <summary>Compiles the network with default AdamW. Smaller batches are accepted without padding.</summary>
     public VisionTrainer(VisionLayer output, int batchSize, VisionLoss loss = VisionLoss.CrossEntropy,
         int seed = 42, int deviceOrdinal = 0, bool fuse = true)
-        : this(output, batchSize, AdamW.Default, loss, seed, deviceOrdinal, fuse)
+        : this(output, batchSize, AdamW.Default, VisionPrecision.Float32, loss, seed, deviceOrdinal, fuse)
+    {
+    }
+
+    /// <summary>Compiles the network with default AdamW and the specified feature precision.</summary>
+    public VisionTrainer(VisionLayer output, int batchSize, VisionPrecision precision,
+        VisionLoss loss = VisionLoss.CrossEntropy, int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+        : this(output, batchSize, AdamW.Default, precision, loss, seed, deviceOrdinal, fuse)
     {
     }
 
     /// <summary>Compiles the network and supplied optimizer into a single training graph for the CUDA device.</summary>
     public VisionTrainer(VisionLayer output, int batchSize, Optimizer optimizer, VisionLoss loss = VisionLoss.CrossEntropy,
         int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+        : this(output, batchSize, optimizer, VisionPrecision.Float32, loss, seed, deviceOrdinal, fuse)
+    {
+    }
+
+    /// <summary>Compiles the network with the specified optimizer and feature precision.</summary>
+    public VisionTrainer(VisionLayer output, int batchSize, Optimizer optimizer, VisionPrecision precision,
+        VisionLoss loss = VisionLoss.CrossEntropy, int seed = 42, int deviceOrdinal = 0, bool fuse = true)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
@@ -93,7 +122,7 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new ArgumentException("Classification requires at least two logits and a valid loss.", nameof(loss));
         }
-        _plan = new(output, fuse, loss, optimizer);
+        _plan = new(output, fuse, loss, optimizer, precision);
         _capacity = batchSize;
         Seed = seed;
         _args = new Args[_plan.Steps.Length];
@@ -101,13 +130,20 @@ public sealed partial class VisionTrainer : IDisposable
         var targetCount = checked(batchSize * OutputSize);
         CuInit.EnsureInit();
         cuDeviceGet(out var device, deviceOrdinal).Ok();
-        var binary = Compile(_plan.Source(), device.GetArchitecture());
+        var arch = device.GetArchitecture();
+        if (precision != VisionPrecision.Float32 && arch < 80)
+        {
+            throw new NotSupportedException("16-bit vision training requires CUDA compute capability 8.0 or later.");
+        }
+        var binary = Compile(_plan.Source(), arch);
         cuCtxCreate_v2(out _context, CUctx_flags.CU_CTX_SCHED_AUTO, device).Ok();
         try
         {
             cuStreamCreate(out _stream, 0).Ok();
             cuModuleLoadData(out _module, binary).Ok();
             _parameters = Allocate(ParameterCount);
+            _computeWeights = _plan.UsesTensorCores ? Allocate(ParameterCount, sizeof(ushort)) : default;
+            _tensorScratch = Allocate(_plan.Steps.Max(s => s.Tensor ? s.TensorScratch(batchSize) : 0));
             _gradients = Allocate(ParameterCount);
             _optimizerState = Allocate(OptimizerStateSize);
             _stats = Allocate(checked(2 * _plan.StatCount));
@@ -134,6 +170,9 @@ public sealed partial class VisionTrainer : IDisposable
     public int ParameterCount => _plan.ParameterCount;
     /// <summary>The immutable update rule. Its state is private to this trainer.</summary>
     public Optimizer Optimizer => _plan.Optimizer;
+    /// <summary>Storage format of every feature map, including those saved for backward.</summary>
+    public VisionPrecision Precision => _plan.Precision;
+    int FeatureBytes => Precision == VisionPrecision.Float32 ? sizeof(float) : sizeof(ushort);
     int OptimizerStateSize => checked(ParameterCount * Optimizer.StateBuffers);
     public int Updates { get; private set; }
     /// <summary>Seed for initialization, dropout and image training. Restored with the optimizer state.</summary>
@@ -171,7 +210,7 @@ public sealed partial class VisionTrainer : IDisposable
             var l = step.Layer;
             var count = checked(_capacity * step.Output.Elements);
             ref var a = ref _args[i];
-            a.Y = Allocate(count);
+            a.Y = Allocate(count, FeatureBytes);
             a.DY = adjoints[slots[i]];
             if (i == 0)
             {
@@ -188,6 +227,11 @@ public sealed partial class VisionTrainer : IDisposable
             a.Salt = Array.IndexOf(_plan.Layers, l);
             a.Rate = l.Rate;
             a.P = Offset(_parameters, step.ParameterOffset);
+            if (step.Tensor)
+            {
+                a.W = new(_computeWeights.Value + (nint)step.ParameterOffset * sizeof(ushort));
+                a.Scratch = _tensorScratch;
+            }
             a.DP = Offset(_gradients, step.ParameterOffset);
             if (step.Output.Op == Operation.MaxPool)
             {
@@ -242,14 +286,27 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new ArgumentException("Expected one output vector per image.", nameof(output));
         }
-        images.CopyTo(FloatInput(images.Length));
+        WriteInput(images);
         Replay(Mode.Predict, n);
         CopyPredictions(n, output);
     }
 
     void CopyPredictions(int n, Span<float> output)
     {
-        Host(_hostResult, output.Length).CopyTo(output);
+        if (Precision == VisionPrecision.Float32)
+        {
+            Host(_hostResult, output.Length).CopyTo(output);
+        }
+        else
+        {
+            var bits = MemoryMarshal.Cast<float, ushort>(Host(_hostResult, (output.Length + 1) / 2));
+            for (var i = 0; i < output.Length; ++i)
+            {
+                output[i] = Precision == VisionPrecision.Float16
+                    ? (float)BitConverter.UInt16BitsToHalf(bits[i])
+                    : BitConverter.Int32BitsToSingle(bits[i] << 16);
+            }
+        }
         if (_plan.Loss == VisionLoss.CrossEntropy)
         {
             for (var i = 0; i < n; ++i)
@@ -293,7 +350,6 @@ public sealed partial class VisionTrainer : IDisposable
         MemoryMarshal.Write(MemoryMarshal.AsBytes(labels), in control);
         var targets = labels.Slice(ControlSize, _capacity * OutputSize);
         var masks = labels[(ControlSize + targets.Length)..];
-        var input = FloatInput(batch.Images.Length);
         if (batch.Targets.Length != n * OutputSize || (!batch.Mask.IsEmpty && batch.Mask.Length != batch.Targets.Length))
         {
             throw new ArgumentException("Expected one target and optional mask vector per image.", nameof(batch));
@@ -335,7 +391,7 @@ public sealed partial class VisionTrainer : IDisposable
             }
             if (!mask.IsEmpty)
             {
-                batch.Images.Span.Slice(i * InputSize, InputSize).CopyTo(input[(used * InputSize)..]);
+                WriteInput(batch.Images.Span.Slice(i * InputSize, InputSize), used * InputSize);
             }
             used++;
         }
@@ -345,7 +401,7 @@ public sealed partial class VisionTrainer : IDisposable
         }
         if (batch.Mask.IsEmpty)
         {
-            batch.Images.Span.CopyTo(input);
+            WriteInput(batch.Images.Span);
         }
         Replay(mode, used);
         var metrics = Host(_hostResult, 2 * used);
@@ -497,13 +553,37 @@ public sealed partial class VisionTrainer : IDisposable
     static CUdeviceptr Offset(CUdeviceptr ptr, int start) => new(ptr.Value + (nint)Bytes(start));
     static unsafe Span<float> Host(IntPtr ptr, int count) => new((void*)ptr, count);
 
-    static CUdeviceptr Allocate(int count)
+    void WriteInput(ReadOnlySpan<float> values, int offset = 0)
+    {
+        var staging = FloatInput(offset + values.Length);
+        if (Precision == VisionPrecision.Float32)
+        {
+            values.CopyTo(staging[offset..]);
+            return;
+        }
+        var bits = MemoryMarshal.Cast<float, ushort>(staging)[offset..];
+        for (var i = 0; i < values.Length; ++i)
+        {
+            var value = values[i];
+            if (Precision == VisionPrecision.Float16)
+            {
+                bits[i] = BitConverter.HalfToUInt16Bits((Half)value);
+            }
+            else
+            {
+                var word = (uint)BitConverter.SingleToInt32Bits(value);
+                bits[i] = float.IsNaN(value) ? (ushort)0x7fff : (ushort)((word + 0x7fffu + ((word >> 16) & 1u)) >> 16);
+            }
+        }
+    }
+
+    static CUdeviceptr Allocate(int count, int elementBytes = sizeof(float))
     {
         if (count == 0)
         {
             return default;
         }
-        cuMemAlloc_v2(out var ptr, Bytes(count)).Ok();
+        cuMemAlloc_v2(out var ptr, (nuint)count * (nuint)elementBytes).Ok();
         return ptr;
     }
 

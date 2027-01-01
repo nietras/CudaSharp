@@ -18,7 +18,7 @@ static class DatasetKinds
 sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFormat Format,
     ImageFitOptions Fit, int BatchSize, Optimizer Optimizer, int Seed, bool Fuse,
     int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save, bool OneCycle,
-    int? SamplesPerEpoch, bool ReplayHard, string? BitmapCache, int BitmapSize)
+    int? SamplesPerEpoch, bool ReplayHard, string? BitmapCache, int BitmapSize, VisionPrecision Precision)
 {
     internal const string Help = """
         --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
@@ -27,12 +27,14 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 [--optimizer adamw|sgd|nesterov] [--momentum RATE | --one-cycle] [--weight-decay RATE]
                 [--samples-per-epoch N] [--replay-hard] [--validation-size N] [--best] [--patience N]
                 [--data-dir PATH] [--image-size N] [--bitmap-cache PATH [--bitmap-size N]]
-                [--save MODEL.onnx] [--unfused]
+                [--precision fp32|bf16|fp16] [--save MODEL.onnx] [--unfused]
         Default: one shuffled compact MNIST epoch, 8-bit grayscale, batch 160, peak AdamW rate 0.012.
         --lr overrides the model's peak rate. SGD defaults to zero momentum, Nesterov to 0.9.
         --one-cycle uses a 30% cosine rise then cosine decay, with inverse momentum (AdamW beta1
         or SGD/Nesterov momentum) from 0.95 to 0.85 and back. Otherwise uses warmup and cosine decay.
         Weight decay defaults to zero (decoupled for AdamW, L2 penalty for SGD and Nesterov).
+        --precision defaults to fp32. bf16 and fp16 store feature maps in 16 bits and use Tensor Cores
+        for eligible dense and pointwise convolutions, with FP32 gradients, reductions and optimizer state.
         Defaults: compact (MNIST), fashion, airbench (CIFAR-10), resnet (CIFAR-100/Tiny), mobile (ImageNet).
         --bit1 thresholds pixels at 128. --fashion selects Fashion-MNIST and implies --train.
         --seed (default 42) controls initialization, shuffle, augmentation and dropout. Training is deterministic
@@ -81,6 +83,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         var augment = false;
         var oneCycle = false;
         var replayHard = false;
+        var precision = VisionPrecision.Float32;
         for (var i = 0; i < args.Length; ++i)
         {
             switch (args[i])
@@ -93,6 +96,15 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 case "--one-cycle": oneCycle = true; break;
                 case "--samples-per-epoch": samples = Integer(); break;
                 case "--replay-hard": replayHard = true; break;
+                case "--precision":
+                    precision = Value().ToLowerInvariant() switch
+                    {
+                        "fp32" => VisionPrecision.Float32,
+                        "bf16" => VisionPrecision.BFloat16,
+                        "fp16" => VisionPrecision.Float16,
+                        _ => throw new ArgumentException("--precision requires fp32, bf16 or fp16.")
+                    };
+                    break;
                 case "--best": best = true; break;
                 case "--fashion": dataset = DatasetKind.Fashion; break;
                 case "--dataset": dataset = ParseDataset(Value()); break;
@@ -178,7 +190,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             _ => ImageFormat.Planar8
         };
         return new(dataset, model, format, fit, batchSize, optimizer, seed, fuse,
-            validation, best, size ?? 224, directory, save, oneCycle, samples, replayHard, bitmapCache, bitmapSize ?? 256);
+            validation, best, size ?? 224, directory, save, oneCycle, samples, replayHard, bitmapCache, bitmapSize ?? 256,
+            precision);
     }
 
     static DatasetKind ParseDataset(string name) => name.ToLowerInvariant() switch

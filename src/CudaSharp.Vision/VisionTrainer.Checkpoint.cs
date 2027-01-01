@@ -40,7 +40,8 @@ public sealed partial class VisionTrainer
         }
     }
 
-    /// <summary>Restores a matching logical graph, objective and optimizer. Capacity, device and fusion may differ.</summary>
+    /// <summary>Restores a matching logical graph, objective and optimizer. Capacity, device, fusion and
+    /// precision may differ. Reuse the same precision for bitwise continuation.</summary>
     public void Restore(Stream source)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

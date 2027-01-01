@@ -12,7 +12,8 @@ namespace CudaSharp.Vision;
 public sealed partial class VisionTrainer
 {
     /// <summary>Exports the inference graph with dynamic NCHW input and a batch of output vectors.</summary>
-    /// <remarks>Dropout is removed; classification includes softmax. See
+    /// <remarks>Exports the logical FP32 graph and master weights, not the trainer's mixed-precision
+    /// rounding. Dropout is removed; classification includes softmax. See
     /// <see href="https://docs.nvidia.com/deeplearning/tensorrt/latest/"/>.</remarks>
     public void ExportOnnx(Stream destination)
     {
