@@ -22,6 +22,11 @@ public partial class Program
 
     public static async Task Main(string[] args)
     {
+        if (args.Contains("--ffcv-resnet18"))
+        {
+            await TrainFfcvResNet18(args);
+            return;
+        }
         if (args.Contains("--train") || args.Contains("--fashion") || args.Contains("--dataset") ||
             args.Contains("--network") || args.Contains("--best") || args.Contains("--patience") ||
             args.Contains("--bitmap-cache") || args.Contains("--bitmap-size") || args.Contains("--precision") ||

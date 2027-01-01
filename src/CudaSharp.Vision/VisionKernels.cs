@@ -55,6 +55,11 @@ static class VisionKernels
             int i = index();
             if (i < a.count) a.w[i] = a.p[i];
         }
+        __device__ float tensorAdjointFactor(Args a) { return VISION_PRECISION == 2 ? float(a.n) : 1.f; }
+        __device__ void packAdjoints(Args a) {
+            int i = index();
+            if (i < a.count) ((Feature*)a.aux)[i] = a.dy[i]*tensorAdjointFactor(a);
+        }
         #endif
         template<bool Add> __device__ void put(float *dst, int i, float value) {
             if (Add) dst[i] += value;
@@ -134,16 +139,20 @@ static class VisionKernels
                 if ((unsigned)y >= H || (unsigned)x >= W) return 0;
                 return a.x[((s/OutArea*C+i/Taps)*H+y)*W+x].bits;
             }
-            static __device__ unsigned adjoint(Args a, int i, int s, float factor) {
+            static __device__ int adjointOffset(int i, int s) {
                 if constexpr (K == 1 && S == 1 && P == 0) {
-                    return Feature::encode(a.dy[offset<O, OutArea>(i, s)]*factor);
+                    return offset<O, OutArea>(i, s);
                 }
                 int k = i%Taps, y = s/W%H+P-k/K, x = s%W+P-k%K;
-                if ((unsigned)y >= Y*S || (unsigned)x >= X*S || y%S || x%S) return 0;
-                return Feature::encode(a.dy[((s/InArea*O+i/Taps)*Y+y/S)*X+x/S]*factor);
+                if ((unsigned)y >= Y*S || (unsigned)x >= X*S || y%S || x%S) return -1;
+                return ((s/InArea*O+i/Taps)*Y+y/S)*X+x/S;
+            }
+            static __device__ unsigned adjoint(Args a, int i, int s, float factor) {
+                int j = adjointOffset(i, s);
+                return j >= 0 ? Feature::encode(a.dy[j]*factor) : 0;
             }
             static __device__ int warp() { return blockIdx.x*8 + threadIdx.x/32; }
-            static __device__ float scale(Args a) { return VISION_PRECISION == 2 ? float(a.n) : 1.f; }
+            static __device__ float scale(Args a) { return tensorAdjointFactor(a); }
             static __device__ void forward(Args a) {
                 int samples = a.n*OutArea, tiles = (samples+7)/8, w = warp();
                 if (w >= (O+15)/16*tiles) return;
@@ -165,7 +174,9 @@ static class VisionKernels
                         if (i < C && s < samples) put<Add>(a.dx, offset<C, InArea>(i, s), v/factor);
                     });
             }
-            static __device__ int chunk(int samples) { return max(256, ((samples-1)/512+1)*16); }
+            static __device__ int chunk(int samples, int maxSplits = 32) {
+                return max(256, ((samples-1)/(maxSplits*16)+1)*16);
+            }
             static __device__ void weights(Args a) {
                 constexpr int Cols = (I+7)/8, Tiles = ((O+15)/16)*Cols;
                 int samples = a.n*OutArea, span = chunk(samples), w = warp(), split = w/Tiles;
@@ -179,7 +190,7 @@ static class VisionKernels
                         if (o < O && i < I) a.scratch[split*I*O+o*I+i] = v;
                     });
             }
-            static __device__ void finishWeights(Args a) {
+            static __device__ void finishWeights(Args a, int maxSplits = 32) {
                 constexpr int Blocks = (I*O+255)/256;
                 int samples = a.n*OutArea;
                 if (Bias && blockIdx.x >= Blocks) {
@@ -192,7 +203,7 @@ static class VisionKernels
                 }
                 int i = index();
                 if (i >= I*O) return;
-                int splits = (samples-1)/chunk(samples)+1;
+                int splits = (samples-1)/chunk(samples, maxSplits)+1;
                 float dw = 0.f;
                 for (int j = 0; j < splits; ++j) dw += a.scratch[j*I*O+i];
                 a.dp[i] = dw/scale(a);
@@ -201,14 +212,15 @@ static class VisionKernels
 
         // A CTA stages each operand once for its eight MMA warps. The padding
         // staggers bank addresses when warp lanes access different tile rows.
-        template<int C, int O, int Area, bool Bias, bool Add>
-        struct BlockedPointwise : TensorAffine<C, 1, Area, O, 1, Area, 1, 1, 0, Bias, Add> {
-            using Base = TensorAffine<C, 1, Area, O, 1, Area, 1, 1, 0, Bias, Add>;
+        template<int C, int H, int W, int O, int Y, int X, int K, int S, int P, bool Bias, bool Add, int MaxSplits>
+        struct BlockedAffine : TensorAffine<C, H, W, O, Y, X, K, S, P, Bias, Add> {
+            using Base = TensorAffine<C, H, W, O, Y, X, K, S, P, Bias, Add>;
+            static constexpr int I = Base::I, Taps = Base::Taps, InArea = Base::InArea, OutArea = Base::OutArea;
             static constexpr int Tile = 32, Width = 64, Pitch = 40;
             static __device__ unsigned pair(const unsigned short *p) { return packFeatures(p[0], p[1]); }
-            static __device__ int samples(Args a) { return a.n*Area; }
-            template<int Channels> static __device__ int offset(int c, int s) {
-                return (s/Area*Channels+c)*Area+s%Area;
+            static __device__ unsigned gradient(Args a, int j, float factor) {
+                if constexpr (K == 3) return ((const Feature*)a.aux)[j].bits;
+                return Feature::encode(a.dy[j]*factor);
             }
             template<bool ARows, bool BColumns, class Left, class Right, class Store>
             static __device__ void product(int row, int col, int limit, int first, int end,
@@ -248,30 +260,70 @@ static class VisionKernels
                 secondHalf.write(row+m, col+Tile+n+lane, write);
             }
             static __device__ void forward(Args a) {
-                int count = samples(a), columns = (count+Width-1)/Width;
-                product<false, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, C,
-                    [&](int o, int c) { return a.w[o*C+c].bits; },
-                    [&](int c, int s) { return a.x[offset<C>(c, s)].bits; },
-                    [&](int o, int s, float x) { a.y[offset<O>(o, s)] = x+(Bias ? a.p[O*C+o] : 0.f); });
+                int count = a.n*OutArea, columns = (count+Width-1)/Width;
+                product<false, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, I,
+                    [&](int o, int i) { return a.w[o*I+i].bits; },
+                    [&](int i, int s) { return Base::pixel(a, i, s); },
+                    [&](int o, int s, float x) {
+                        a.y[Base::template offset<O, OutArea>(o, s)] = x+(Bias ? a.p[O*I+o] : 0.f);
+                    });
             }
             static __device__ void backward(Args a) {
-                int count = samples(a), columns = (count+Width-1)/Width;
+                if constexpr (K == 3 && S == 2 && P == 1 && H%2 == 0 && W%2 == 0) {
+                    int count = a.n*(InArea/4), columns = (count+Width-1)/Width;
+                    int blocks = C/Tile*columns, local = blockIdx.x%blocks;
+                    int row = local/columns*Tile, col = local%columns*Width;
+                    switch (blockIdx.x/blocks) {
+                        case 0: backwardPhase<0, 0>(a, count, row, col); break;
+                        case 1: backwardPhase<0, 1>(a, count, row, col); break;
+                        case 2: backwardPhase<1, 0>(a, count, row, col); break;
+                        case 3: backwardPhase<1, 1>(a, count, row, col); break;
+                    }
+                    return;
+                }
+                int count = a.n*InArea, columns = (count+Width-1)/Width;
                 float factor = Base::scale(a);
-                product<true, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, O,
-                    [&](int c, int o) { return a.w[o*C+c].bits; },
-                    [&](int o, int s) { return Feature::encode(a.dy[offset<O>(o, s)]*factor); },
-                    [&](int c, int s, float x) { put<Add>(a.dx, offset<C>(c, s), x/factor); });
+                product<true, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, O*Taps,
+                    [&](int c, int i) { return a.w[i/Taps*I+c*Taps+i%Taps].bits; },
+                    [&](int i, int s) {
+                        int j = Base::adjointOffset(i, s);
+                        return j >= 0 ? gradient(a, j, factor) : 0;
+                    },
+                    [&](int c, int s, float x) { put<Add>(a.dx, Base::template offset<C, InArea>(c, s), x/factor); });
+            }
+            // Stride two has four input parities. Only taps of matching parity see a real output gradient.
+            template<int Py, int Px>
+            static __device__ void backwardPhase(Args a, int count, int row, int col) {
+                constexpr int Rows = Py+1, Cols = Px+1, PhaseTaps = Rows*Cols, PhaseArea = InArea/4;
+                constexpr int HalfH = H/2, HalfW = W/2;
+                float factor = Base::scale(a);
+                product<true, true>(row, col, count, 0, O*PhaseTaps,
+                    [&](int c, int i) {
+                        int k = i%PhaseTaps, ky = 2*(k/Cols)+1-Py, kx = 2*(k%Cols)+1-Px;
+                        return a.w[i/PhaseTaps*I+c*Taps+3*ky+kx].bits;
+                    },
+                    [&](int i, int s) {
+                        int k = i%PhaseTaps;
+                        int y = s/HalfW%HalfH+Py-k/Cols, x = s%HalfW+Px-k%Cols;
+                        if ((unsigned)y >= Y || (unsigned)x >= X) return 0u;
+                        return gradient(a, ((s/PhaseArea*O+i/PhaseTaps)*Y+y)*X+x, factor);
+                    },
+                    [&](int c, int s, float value) {
+                        int y = 2*(s/HalfW%HalfH)+Py, x = 2*(s%HalfW)+Px;
+                        put<Add>(a.dx, ((s/PhaseArea*C+c)*H+y)*W+x, value/factor);
+                    });
             }
             static __device__ void weights(Args a) {
-                constexpr int Columns = C/Width, Tiles = O/Tile*Columns;
-                int count = samples(a), chunk = Base::chunk(count), split = blockIdx.x/Tiles;
+                constexpr int Columns = (I+Width-1)/Width, Tiles = O/Tile*Columns;
+                int count = a.n*OutArea, chunk = Base::chunk(count, MaxSplits), split = blockIdx.x/Tiles;
                 int first = split*chunk, end = min(first+chunk, count);
                 float factor = Base::scale(a);
-                product<false, false>(blockIdx.x%Tiles/Columns*Tile, blockIdx.x%Columns*Width, C, first, end,
-                    [&](int o, int s) { return Feature::encode(a.dy[offset<O>(o, s)]*factor); },
-                    [&](int s, int c) { return a.x[offset<C>(c, s)].bits; },
-                    [&](int o, int c, float x) { a.scratch[split*O*C+o*C+c] = x; });
+                product<false, false>(blockIdx.x%Tiles/Columns*Tile, blockIdx.x%Columns*Width, I, first, end,
+                    [&](int o, int s) { return gradient(a, Base::template offset<O, OutArea>(o, s), factor); },
+                    [&](int s, int i) { return Base::pixel(a, i, s); },
+                    [&](int o, int i, float x) { a.scratch[split*O*I+o*I+i] = x; });
             }
+            static __device__ void finishWeights(Args a) { Base::finishWeights(a, MaxSplits); }
         };
         #endif
 
@@ -484,6 +536,58 @@ static class VisionKernels
                 if (y < Y && x < X)
                     dx = Max ? (((int*)a.aux)[j] == i ? a.dy[j] : 0.f) : a.dy[j]/(KH*KW);
                 put<Add>(a.dx, i, dx);
+            }
+        };
+
+        template<int H, int W, int K, int S, int Pad, bool Add> struct OverlappingMax {
+            static constexpr int Y = (H+2*Pad-K)/S+1, X = (W+2*Pad-K)/S+1;
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i >= a.count) return;
+                int y = i/X%Y*S-Pad, x = i%X*S-Pad, plane = i/(Y*X)*H*W;
+                float v = -__int_as_float(0x7f800000);
+                int arg = -1;
+                for (int r = max(0,y); r < min(H,y+K); ++r)
+                    for (int c = max(0,x); c < min(W,x+K); ++c) {
+                        int j = plane+r*W+c;
+                        if (arg < 0 || a.x[j] > v) { v = a.x[j]; arg = j; }
+                    }
+                if (a.training) ((int*)a.aux)[i] = arg;
+                a.y[i] = v;
+            }
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i >= a.count/(Y*X)*H*W) return;
+                int y = i/W%H+Pad, x = i%W+Pad, plane = i/(H*W)*Y*X;
+                float dx = 0.f;
+                for (int r = (max(0,y-K+1)+S-1)/S; r <= min(Y-1,y/S); ++r)
+                    for (int c = (max(0,x-K+1)+S-1)/S; c <= min(X-1,x/S); ++c) {
+                        int j = plane+r*X+c;
+                        if (((int*)a.aux)[j] == i) dx += a.dy[j];
+                    }
+                put<Add>(a.dx, i, dx);
+            }
+        };
+
+        template<int H, int W, bool Add> struct Blur {
+            template<typename T> static __device__ float blurred(const T* input, int i) {
+                int y = i/W%H, x = i%W;
+                float sum = 0.f;
+                #pragma unroll
+                for (int dy = -1; dy <= 1; ++dy)
+                    #pragma unroll
+                    for (int dx = -1; dx <= 1; ++dx)
+                        if (unsigned(y+dy) < H && unsigned(x+dx) < W)
+                            sum += float(input[i+dy*W+dx])*(2-abs(dy))*(2-abs(dx));
+                return sum*.0625f;
+            }
+            static __device__ void forward(Args a) {
+                int i = index();
+                if (i < a.count) a.y[i] = blurred(a.x, i);
+            }
+            static __device__ void backward(Args a) {
+                int i = index();
+                if (i < a.count) put<Add>(a.dx, i, blurred(a.dy, i));
             }
         };
 
@@ -710,6 +814,14 @@ static class VisionKernels
             }
             if constexpr (C == 3) {
                 if (a.salt == 3) j = j/Size*Size + j%Area*3 + j/Area%3;
+                if (a.salt == 4) {
+                    int c = j/Area%3;
+                    const float mean[] = {.485f, .456f, .406f};
+                    const float std[] = {.229f, .224f, .225f};
+                    int bgr = j/Size*Size + j%Area*3 + 2-c;
+                    a.y[i] = (bytes[bgr]*(1.f/255.f)-mean[c])/std[c];
+                    return;
+                }
             }
             a.y[i] = bytes[j]*(1.f/255.f);
         }
@@ -724,20 +836,25 @@ static class VisionKernels
             for (int j = lane+32; j < O; j += 32) peak = fmaxf(peak, row[j]);
             for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
             int prediction = O;
-            float denom = 0.f;
+            float denom = 0.f, sumLogits = 0.f;
             for (int j = lane; j < O; j += 32) {
                 if (row[j] == peak) prediction = min(prediction, j);
                 denom += expf(row[j]-peak);
+                if (a.rate != 0.f) sumLogits += row[j]-peak;
             }
             for (int d = 16; d; d >>= 1) prediction = min(prediction, __shfl_down_sync(0xffffffff, prediction, d));
             denom = warpSum(denom);
             denom = __shfl_sync(0xffffffff, denom, 0);
+            if (a.rate != 0.f) sumLogits = warpSum(sumLogits);
+            float uniform = a.rate/O, scale = a.scratch ? a.scratch[0] : 1.f;
             if (!lane) {
-                a.p[2*n] = logf(denom)-(row[label]-peak);
+                a.p[2*n] = logf(denom)-(1.f-a.rate)*(row[label]-peak)-uniform*sumLogits;
                 a.p[2*n+1] = prediction != label;
             }
-            for (int j = lane; j < O; j += 32)
-                a.dy[n*O+j] = (expf(row[j]-peak)/denom-float(j == label))/a.n;
+            for (int j = lane; j < O; j += 32) {
+                float target = uniform + (1.f-a.rate)*float(j == label);
+                a.dy[n*O+j] = (expf(row[j]-peak)/denom-target)*scale/a.n;
+            }
         }
         template<int O, Loss Kind> __device__ void objectiveImpl(Args a) {
             if constexpr (Kind == CrossEntropy && O > 32) {
@@ -765,6 +882,7 @@ static class VisionKernels
                 if (Kind == CrossEntropy) {
                     float z = a.y[i]-maxLogit;
                     float target = a.skip ? float(j == label) : targets[i];
+                    target = (1.f-a.rate)*target+a.rate/O;
                     loss += target*(logf(denom)-z);
                     g = expf(z)/denom-target;
                 } else {
@@ -774,7 +892,7 @@ static class VisionKernels
                     loss += weight*(Kind == MeanSquaredError ? d*d : fabsf(d));
                     g = weight*(Kind == MeanSquaredError ? 2.f*d : float((d>0.f)-(d<0.f)));
                 }
-                a.dy[i] = g/a.n;
+                a.dy[i] = g*(a.scratch ? a.scratch[0] : 1.f)/a.n;
             }
             a.p[2*n] = loss;
             a.p[2*n+1] = error;
@@ -795,13 +913,32 @@ static class VisionKernels
             int i = index();
             if (i >= a.count) return;
             Control c = *a.control;
-            float g = a.dp[i] + c.decay*a.p[i];
+            if (a.scratch && a.scratch[2] != 0.f) return;
+            float g = a.dp[i]/(a.scratch ? a.scratch[0] : 1.f) + (a.training ? 0.f : c.decay*a.p[i]);
             if constexpr (Velocity) {
                 float velocity = c.coefficient*a.aux[i] + g;
                 a.aux[i] = velocity;
                 g = Nesterov ? g + c.coefficient*velocity : velocity;
             }
             a.p[i] -= c.rate*g;
+        }
+
+        __device__ void checkScale(Args a) {
+            int i = index();
+            if (i < a.count && !isfinite(a.dp[i]))
+                atomicExch((int*)(a.scratch+2), __float_as_int(1.f));
+        }
+
+        __device__ void updateScale(Args a) {
+            if (index() != 0) return;
+            if (a.scratch[2] != 0.f) {
+                a.scratch[0] = fmaxf(a.scratch[0]*.5f, 0x1p-126f);
+                a.scratch[1] = 0.f;
+            } else if (++a.scratch[1] == 2000.f) {
+                if (isfinite(a.scratch[0]*2.f)) a.scratch[0] *= 2.f;
+                a.scratch[1] = 0.f;
+            }
+            a.scratch[2] = 0.f;
         }
         """;
 }

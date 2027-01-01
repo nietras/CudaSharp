@@ -112,7 +112,23 @@ public sealed partial class VisionTrainer
                 case Operation.MaxPool:
                     var pool = Node(layer.Op.ToString(), y, x);
                     pool.Attribute.Add(Ints("kernel_shape", layer.KernelHeight, layer.KernelWidth));
-                    pool.Attribute.Add(Ints("strides", layer.KernelHeight, layer.KernelWidth));
+                    pool.Attribute.Add(layer.Op == Operation.MaxPool
+                        ? Ints("strides", layer.Stride, layer.Stride)
+                        : Ints("strides", layer.KernelHeight, layer.KernelWidth));
+                    if (layer.Padding != 0)
+                    {
+                        pool.Attribute.Add(Ints("pads", layer.Padding, layer.Padding, layer.Padding, layer.Padding));
+                    }
+                    break;
+                case Operation.Blur:
+                    var filters = new float[c * 9];
+                    for (var tap = 0; tap < filters.Length; ++tap)
+                    {
+                        filters[tap] = (2 - Math.Abs(tap / 3 % 3 - 1)) * (2 - Math.Abs(tap % 3 - 1)) / 16f;
+                    }
+                    var blur = Node("Conv", y, x, Tensor(y + ".filter", filters, 0, filters.Length, [c, 1, 3, 3]));
+                    blur.Attribute.Add(Ints("pads", 1, 1, 1, 1));
+                    blur.Attribute.Add(Int("group", c));
                     break;
                 case Operation.Add:
                     Node("Add", y, x, names[layer.Skip!]);

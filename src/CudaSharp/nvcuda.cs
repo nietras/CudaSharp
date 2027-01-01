@@ -1071,7 +1071,7 @@ public static partial class nvcuda
     public static partial CUresult cuMemHostAlloc(out IntPtr pp, nuint bytesize, uint Flags);
 
     /// <summary>Returns free and total device memory for the current context.</summary>
-    [LibraryImport(LibName)]
+    [LibraryImport(LibName, EntryPoint = "cuMemGetInfo_v2")]
     public static partial CUresult cuMemGetInfo(out nuint free, out nuint total);
 
     /// <summary>Returns the allocation base and size for a device pointer.</summary>

@@ -42,19 +42,39 @@ sealed class VisionPlan
         public int TensorForwardBlocks(int n) => Blocked
             ? Tiles(Output.Channels, 32) * Tiles(n * Area, 64)
             : Tiles(Tiles(Output.Channels, 16) * Tiles(n * Area, 8), 8);
-        public int TensorBackwardBlocks(int n) => Blocked
-            ? Tiles(TensorInputChannels, 32) * Tiles(n * TensorInputArea, 64)
-            : Tiles(Tiles(TensorInputChannels, 16) * Tiles(n * TensorInputArea, 8), 8);
+        public int TensorBackwardBlocks(int n)
+        {
+            var samples = n * TensorInputArea;
+            if (!Blocked)
+            {
+                return Tiles(Tiles(TensorInputChannels, 16) * Tiles(samples, 8), 8);
+            }
+            var phased = Layer is { KernelWidth: 3, Stride: 2, Padding: 1 } &&
+                Layer.Source!.Height % 2 == 0 && Layer.Source.Width % 2 == 0;
+            var columns = phased ? 4 * Tiles(samples / 4, 64) : Tiles(samples, 64);
+            return Tiles(TensorInputChannels, 32) * columns;
+        }
+
+        int BlockedWeightTiles => Tiles(Output.Channels, 32) * Tiles(Layer.FanIn, 64);
+        // Keep small filters parallel without reserving 32 partial gradients for wide filters.
+        public int TensorWeightSplitLimit => Blocked && Layer.KernelWidth > 1
+            ? Math.Clamp(Tiles(1024, BlockedWeightTiles), 8, 128)
+            : 32;
+
         public int TensorWeightBlocks(int n)
         {
             var samples = n * Area;
-            var chunk = Math.Max(256, Tiles(samples, 512) * 16);
+            var chunk = Math.Max(256, Tiles(samples, TensorWeightSplitLimit * 16) * 16);
             var splits = Tiles(samples, chunk);
-            return Blocked ? splits * Tiles(Output.Channels, 32) * Tiles(Layer.FanIn, 64)
+            return Blocked ? splits * BlockedWeightTiles
                 : Tiles(splits * Tiles(Output.Channels, 16) * Tiles(Layer.FanIn, 8), 8);
         }
 
-        public int TensorScratch(int n) => checked(Math.Min(32, Tiles(n * Area, 256)) * Layer.WeightCount);
+        public bool PackAdjoints => Blocked && Layer.KernelWidth == 3;
+        public int TensorWeightScratch(int n) =>
+            checked(Math.Min(TensorWeightSplitLimit, Tiles(n * Area, 256)) * Layer.WeightCount);
+        public int TensorScratch(int n) =>
+            checked(TensorWeightScratch(n) + (PackAdjoints ? Tiles(n * Output.Elements, 2) : 0));
 
         public int NormTiles(int n) => n * Area < 4 * NormTileSize ? 1 : Tiles(n * Area, NormTileSize);
 
@@ -80,7 +100,7 @@ sealed class VisionPlan
     }
 
     public VisionPlan(VisionLayer output, bool fuse, VisionLoss loss, Optimizer optimizer,
-        VisionPrecision precision = VisionPrecision.Float32)
+        VisionPrecision precision = VisionPrecision.Float32, bool fuseClassifier = true)
     {
         ArgumentNullException.ThrowIfNull(optimizer);
         if (!Enum.IsDefined(precision))
@@ -91,7 +111,7 @@ sealed class VisionPlan
         Optimizer = optimizer;
         Loss = loss;
         Layers = output.TopologicalOrder();
-        FuseClassifier = precision == VisionPrecision.Float32 && fuse && output.Op == Operation.Dense &&
+        FuseClassifier = fuseClassifier && precision == VisionPrecision.Float32 && fuse && output.Op == Operation.Dense &&
             output.Elements <= 32 && loss == VisionLoss.CrossEntropy;
         var uses = Layers.ToDictionary(l => l, _ => 0);
         foreach (var layer in Layers)
@@ -124,7 +144,8 @@ sealed class VisionPlan
                 {
                     source++;
                 }
-                if (source + 1 < Layers.Length && Layers[source + 1] is { Op: Operation.MaxPool, KernelWidth: 2 } pool &&
+                if (source + 1 < Layers.Length &&
+                    Layers[source + 1] is { Op: Operation.MaxPool, KernelWidth: 2, Stride: 2, Padding: 0 } pool &&
                     pool.Source == Layers[source])
                 {
                     i = source + 1;
@@ -133,9 +154,22 @@ sealed class VisionPlan
             var last = Layers[i];
             var tensor = precision != VisionPrecision.Float32 && layer == last && layer.Channels >= 16 &&
                 layer.FanIn >= 16 && (layer.Op == Operation.Dense || layer is { Op: Operation.Conv, Groups: 1 });
-            var blocked = tensor && fuse && layer is { Op: Operation.Conv, KernelWidth: 1, Stride: 1 } &&
-                layer.FanIn >= 128 && layer.Channels >= 128 && layer.FanIn % 64 == 0 &&
-                layer.Channels % 32 == 0 && layer.Height * layer.Width >= 32;
+            var area = layer.Height * layer.Width;
+            var blocked = tensor && fuse && layer.Op == Operation.Conv && layer.Channels % 32 == 0 &&
+                (layer.KernelWidth switch
+                {
+                    1 => layer is { Stride: 1, Padding: 0, FanIn: >= 128, Channels: >= 128 } &&
+                        layer.FanIn % 64 == 0 && area >= 32,
+                    3 => layer is { Stride: 1 or 2, Padding: 1, Channels: >= 64 } &&
+                        layer.FanIn % 64 == 0 && area >= 25,
+                    // The RGB stem has a partial weight tile but does not compute input adjoints.
+                    7 => layer is
+                    {
+                        Stride: 2, Padding: 3, Channels: >= 64,
+                        Source: { Op: Operation.Input, Channels: 3 }
+                    } && area >= 32,
+                    _ => false
+                });
             indices.Add(last, steps.Count);
             steps.Add(new(layer, last, layer.Source == null ? -1 : indices[layer.Source],
                 layer.Skip == null ? -1 : indices[layer.Skip], ParameterCount, StatCount, tensor, blocked));
@@ -196,7 +230,7 @@ sealed class VisionPlan
         }
     }
 
-    public string Source(int capacity)
+    public string Source(int capacity, bool scaleGradients = false)
     {
         var code = new StringBuilder();
         code.AppendLine(CultureInfo.InvariantCulture, $"#define VISION_PRECISION {(int)Precision}");
@@ -208,6 +242,10 @@ sealed class VisionPlan
         if (UsesTensorCores)
         {
             Kernel("cast_weights", "castWeights(a)");
+        }
+        if (Steps.Any(s => s.PackAdjoints))
+        {
+            Kernel("pack_adjoints", "packAdjoints(a)");
         }
         var input = Layers[0];
         Kernel("decode", $"decodeImpl<{input.Channels},{input.Height},{input.Width}>(a)");
@@ -226,7 +264,8 @@ sealed class VisionPlan
             {
                 Operation.Dense when step.Tensor => $"TensorAffine<{l.FanIn},1,1,{y.Channels},1,1,1,1,0,{bias},{add}>",
                 Operation.Conv when step.Blocked =>
-                    $"BlockedPointwise<{l.FanIn},{y.Channels},{step.Area},{bias},{add}>",
+                    $"BlockedAffine<{x.Channels},{x.Height},{x.Width},{y.Channels},{y.Height},{y.Width}," +
+                    $"{l.KernelWidth},{l.Stride},{l.Padding},{bias},{add},{step.TensorWeightSplitLimit}>",
                 Operation.Conv when step.Tensor => $"TensorAffine<{x.Channels},{x.Height},{x.Width}," +
                     $"{y.Channels},{y.Height},{y.Width},{l.KernelWidth},{l.Stride},{l.Padding},{bias},{add}>",
                 Operation.Conv => $"Conv<{x.Channels},{x.Height},{x.Width},{y.Channels},{y.Height},{y.Width}," +
@@ -239,7 +278,10 @@ sealed class VisionPlan
                 Operation.LayerNorm => $"TokenNorm<{l.Channels},{step.Area},{BitConverter.SingleToUInt32Bits(LayerNormEpsilon)}u,{add}>",
                 Operation.PositionEmbedding => $"Position<{l.Elements},{add}>",
                 Operation.Attention => $"Attention<{l.Groups},{l.Channels / l.Groups},{step.Area},{add}>",
+                Operation.Blur => $"Blur<{l.Height},{l.Width},{add}>",
                 Operation.Concat => $"Concat<{x.Elements},{l.Skip!.Elements},{add},{addSkip}>",
+                Operation.MaxPool when l.Padding != 0 || l.Stride != l.KernelWidth =>
+                    $"OverlappingMax<{x.Height},{x.Width},{l.KernelWidth},{l.Stride},{l.Padding},{add}>",
                 Operation.MaxPool or Operation.AveragePool =>
                     $"Pool<{x.Height},{x.Width},{l.KernelHeight},{l.KernelWidth},{(l.Op == Operation.MaxPool ? 1 : 0)},{add}>",
                 _ => $"Point<{l.Op},{add},{addSkip}>"
@@ -285,6 +327,11 @@ sealed class VisionPlan
             Sgd sgd => $"sgd<{sgd.StateBuffers},{(sgd.Nesterov ? 1 : 0)}>(a)",
             _ => throw new NotSupportedException(Optimizer.GetType().Name)
         });
+        if (scaleGradients)
+        {
+            Kernel("scale_check", "checkScale(a)");
+            Kernel("scale_update", "updateScale(a)");
+        }
         return code.ToString();
 
         void Kernel(string name, string body) =>

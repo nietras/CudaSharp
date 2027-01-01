@@ -10,27 +10,38 @@ public sealed partial class VisionTrainer
 {
     /// <summary>Saves parameters, normalization statistics, optimizer state including scheduled AdamW
     /// bias correction, update count and training seed. The caller owns the schedule.</summary>
-    public void Save(Stream destination)
+    public void Save(Stream destination) => SaveCore(destination, spatial: true);
+
+    /// <summary>Saves state for the same architecture at another spatial resolution.</summary>
+    /// <remarks>Nonspatial operation settings and parameter shapes must still match. See
+    /// <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html"/>.</remarks>
+    public void SaveForResize(Stream destination) => SaveCore(destination, spatial: false);
+
+    void SaveCore(Stream destination, bool spatial)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(destination);
         using var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true);
         var version = _beta1Product.HasValue ? ScheduledVersion : FixedVersion;
         writer.Write(version);
-        writer.Write(Description(version));
+        writer.Write(Description(version, spatial));
         writer.Write(Updates);
         writer.Write(Seed);
         if (_beta1Product is double product)
         {
             writer.Write(product);
         }
-        var buffer = new float[Math.Max(ParameterCount, 2 * _plan.StatCount)];
+        var buffer = new float[Math.Max(3, Math.Max(ParameterCount, 2 * _plan.StatCount))];
         Write(_parameters, ParameterCount);
         for (var i = 0; i < Optimizer.StateBuffers; ++i)
         {
             Write(Offset(_optimizerState, i * ParameterCount), ParameterCount);
         }
         Write(_stats, 2 * _plan.StatCount);
+        if (_lossScale != default)
+        {
+            Write(_lossScale, 3);
+        }
 
         void Write(CUdeviceptr ptr, int size)
         {
@@ -42,7 +53,13 @@ public sealed partial class VisionTrainer
 
     /// <summary>Restores a matching logical graph, objective and optimizer. Capacity, device, fusion and
     /// precision may differ. Reuse the same precision for bitwise continuation.</summary>
-    public void Restore(Stream source)
+    public void Restore(Stream source) => RestoreCore(source, spatial: true);
+
+    /// <summary>Restores state saved for progressive resizing, including the optimizer update count.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html"/>.</remarks>
+    public void RestoreForResize(Stream source) => RestoreCore(source, spatial: false);
+
+    void RestoreCore(Stream source, bool spatial)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(source);
@@ -53,7 +70,7 @@ public sealed partial class VisionTrainer
         {
             throw new InvalidDataException("Checkpoint optimizer or format does not match.");
         }
-        var description = Description(version);
+        var description = Description(version, spatial);
         if (!reader.ReadBytes(description.Length).AsSpan().SequenceEqual(description))
         {
             throw new InvalidDataException("Checkpoint architecture, objective, optimizer or format does not match.");
@@ -70,13 +87,18 @@ public sealed partial class VisionTrainer
         RestoreState(state, updates, seed, product);
     }
 
-    int StateSize => checked(ParameterCount + OptimizerStateSize + 2 * _plan.StatCount);
+    int StatsSize => 2 * _plan.StatCount;
+    int StateSize => checked(ParameterCount + OptimizerStateSize + StatsSize + (_lossScale != default ? 3 : 0));
 
     void DownloadState(Span<float> state)
     {
         Download(_parameters, state[..ParameterCount]);
         Download(_optimizerState, state.Slice(ParameterCount, OptimizerStateSize));
-        Download(_stats, state[(ParameterCount + OptimizerStateSize)..]);
+        Download(_stats, state.Slice(ParameterCount + OptimizerStateSize, StatsSize));
+        if (_lossScale != default)
+        {
+            Download(_lossScale, state[^3..]);
+        }
     }
 
     void RestoreState(float[] state, int updates, int seed, double? product)
@@ -91,7 +113,11 @@ public sealed partial class VisionTrainer
         {
             Upload(_parameters, state.AsSpan(0, ParameterCount));
             Upload(_optimizerState, state.AsSpan(ParameterCount, OptimizerStateSize));
-            Upload(_stats, state.AsSpan(ParameterCount + OptimizerStateSize));
+            Upload(_stats, state.AsSpan(ParameterCount + OptimizerStateSize, StatsSize));
+            if (_lossScale != default)
+            {
+                Upload(_lossScale, state.AsSpan(state.Length - 3));
+            }
             Updates = updates;
             Seed = seed;
             _beta1Product = product;
@@ -106,11 +132,12 @@ public sealed partial class VisionTrainer
     const string ScheduledAdam = "CudaSharp.Vision/3";
     const string CustomNormalization = "CudaSharp.Vision/4";
     const string ScheduledCustomNormalization = "CudaSharp.Vision/5";
-    string FixedVersion => _plan.HasCustomBatchNorm ? CustomNormalization :
+    string FixedVersion => _numerics != default ? "CudaSharp.Vision/6" : _plan.HasCustomBatchNorm ? CustomNormalization :
         Optimizer is AdamW { Beta1: 0.9, Beta2: 0.999, Epsilon: 1e-8f } ? DefaultAdam : "CudaSharp.Vision/2";
-    string ScheduledVersion => _plan.HasCustomBatchNorm ? ScheduledCustomNormalization : ScheduledAdam;
+    string ScheduledVersion => _numerics != default ? "CudaSharp.Vision/7" :
+        _plan.HasCustomBatchNorm ? ScheduledCustomNormalization : ScheduledAdam;
 
-    byte[] Description(string version)
+    byte[] Description(string version, bool spatial = true)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
@@ -134,6 +161,13 @@ public sealed partial class VisionTrainer
                     throw new NotSupportedException(Optimizer.GetType().Name);
             }
         }
+        if (_numerics != default)
+        {
+            writer.Write(_numerics.LabelSmoothing);
+            writer.Write(_numerics.DynamicLossScaling);
+            writer.Write(_numerics.ExcludeBatchNormFromDecay);
+            writer.Write(_numerics.FanOutInitialization);
+        }
         writer.Write(_plan.Loss.ToString());
         writer.Write(_plan.Layers.Length);
         foreach (var l in _plan.Layers)
@@ -142,16 +176,23 @@ public sealed partial class VisionTrainer
             writer.Write(Array.IndexOf(_plan.Layers, l.Source));
             writer.Write(Array.IndexOf(_plan.Layers, l.Skip));
             writer.Write(l.Channels);
-            writer.Write(l.Height);
-            writer.Write(l.Width);
-            writer.Write(l.KernelHeight);
-            writer.Write(l.KernelWidth);
+            writer.Write(spatial ? l.Height : 0);
+            writer.Write(spatial ? l.Width : 0);
+            var global = !spatial && l.Op == VisionLayer.Operation.AveragePool && l.Stride == 1 &&
+                l.Source!.Height == l.KernelHeight && l.Source.Width == l.KernelWidth;
+            writer.Write(global ? 0 : l.KernelHeight);
+            writer.Write(global ? 0 : l.KernelWidth);
             writer.Write(l.Stride);
             writer.Write(l.Padding);
             writer.Write(l.Groups);
+            if (!spatial)
+            {
+                writer.Write(l.WeightCount);
+            }
             writer.Write(l.ParameterCount);
             writer.Write(l.Rate);
-            if (version is CustomNormalization or ScheduledCustomNormalization && l.Op == VisionLayer.Operation.BatchNorm)
+            if ((version is CustomNormalization or ScheduledCustomNormalization || _numerics != default) &&
+                l.Op == VisionLayer.Operation.BatchNorm)
             {
                 writer.Write(l.Epsilon);
             }

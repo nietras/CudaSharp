@@ -62,6 +62,14 @@ public sealed partial class VisionTrainer
     /// <remarks>Uses the training graph's byte layout and scaling. See
     /// <see href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/#pinned-memory"/>.</remarks>
     public void PredictImages(ReadOnlySpan<byte> images, ImageFormat format, Span<float> output)
+        => PredictImagesCore(images, format, output, probabilities: true);
+
+    /// <summary>Predicts raw class scores, for example to combine predictions across augmented views.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.</remarks>
+    public void PredictImageLogits(ReadOnlySpan<byte> images, ImageFormat format, Span<float> output)
+        => PredictImagesCore(images, format, output, probabilities: false);
+
+    void PredictImagesCore(ReadOnlySpan<byte> images, ImageFormat format, Span<float> output, bool probabilities)
     {
         CheckFormat(format);
         var stride = ImageDataset.EncodedSize(format, InputSize);
@@ -86,7 +94,7 @@ public sealed partial class VisionTrainer
                 var graph = Graph(Mode.Predict, n, format, 0);
                 cuGraphLaunch(graph, _stream).Ok();
                 cuStreamSynchronize(_stream).Ok();
-                CopyPredictions(n, output[..(n * OutputSize)]);
+                CopyPredictions(n, output[..(n * OutputSize)], probabilities);
                 images = images[bytes..];
                 output = output[(n * OutputSize)..];
                 samples -= n;
@@ -226,7 +234,7 @@ public sealed partial class VisionTrainer
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_plan.Loss != VisionLoss.CrossEntropy || !Enum.IsDefined(format) ||
-            (format == ImageFormat.Bgr24 && _plan.Layers[0].Channels != 3))
+            (format is ImageFormat.Bgr24 or ImageFormat.ImageNetBgr24 && _plan.Layers[0].Channels != 3))
         {
             throw new ArgumentException("Expected classification and a compatible input format.", nameof(format));
         }
@@ -240,6 +248,10 @@ public sealed partial class VisionTrainer
         }
         var bytes = checked((ControlSize + _capacity) * sizeof(float) +
             _capacity * (InputSize + Unsafe.SizeOf<Transform>()));
+        if (_slots.Count < 2)
+        {
+            CheckDeviceMemory((2L - _slots.Count) * bytes);
+        }
         while (_slots.Count < 2)
         {
             var slot = new Slot();

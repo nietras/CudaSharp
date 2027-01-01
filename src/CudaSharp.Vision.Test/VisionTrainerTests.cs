@@ -18,6 +18,119 @@ namespace CudaSharp.Vision.Test;
 [TestClass]
 public class VisionTrainerTests
 {
+    /// <summary>The preset keeps the reference parameter count and downsampling at both training sizes.</summary>
+    [TestMethod]
+    [DataRow(160)]
+    [DataRow(192)]
+    public void FfcvResNet18Shapes(int size)
+    {
+        var model = VisionLayer.Input(3, size, size).Apply(VisionModels.FfcvResNet18(1000));
+        var layers = model.TopologicalOrder();
+        Assert.AreEqual(11_689_512, layers.Sum(x => x.ParameterCount));
+        Assert.AreEqual(1000, model.Elements);
+        Assert.AreEqual(3, layers.Count(x => x.Op == VisionLayer.Operation.Blur));
+        foreach (var (channels, stride) in new[] { (64, 4), (128, 8), (256, 16), (512, 32) })
+        {
+            var side = size / stride;
+            Assert.AreEqual(2, layers.Count(x => x.Op == VisionLayer.Operation.Add &&
+                x.Channels == channels && x.Width == side && x.Height == side));
+        }
+    }
+
+    /// <summary>A shared max receives all four padded-window gradients through the fixed blur.</summary>
+    [TestMethod]
+    public void FfcvPoolingAccumulatesOverlappingGradients()
+    {
+        RequireDevice();
+        var output = VisionLayer.Input(1, 4, 4).PositionEmbedding().MaxPool2D(3, 2, 1)
+            .Blur2D().GlobalAveragePool2D().Dense(1, bias: false);
+        using var trainer = new VisionTrainer(output, 1, new Sgd(), VisionLoss.MeanSquaredError);
+        var (positions, weight) = Parameters();
+        const int center = 5;
+        const float coefficient = 9f / 16;
+        var images = new float[16];
+        images[center] = 1;
+        var expected = (1 + positions[center]) * coefficient * weight;
+        var actual = new float[1];
+        trainer.Predict(images, actual);
+        Assert.AreEqual(expected, actual[0], 1e-6f);
+        CheckOnnx(trainer, images, 1, 1, 4, 4);
+
+        const float rate = 0.1f;
+        trainer.Train(new VisionBatch(images, new float[1]), rate);
+        var (updated, _) = Parameters();
+        var gradient = 2 * expected * coefficient * weight;
+        Assert.AreEqual(positions[center] - rate * gradient, updated[center], 1e-6f);
+        Assert.AreEqual(positions[0], updated[0]);
+
+        (float[] Positions, float Weight) Parameters()
+        {
+            using var stream = new MemoryStream();
+            trainer.ExportOnnx(stream);
+            var initializer = Onnx.ModelProto.Parser.ParseFrom(stream.ToArray()).Graph.Initializer;
+            var position = initializer.Single(x => x.Name.EndsWith(".positions", StringComparison.Ordinal));
+            var weights = initializer.Single(x => x.Name.EndsWith(".weights", StringComparison.Ordinal));
+            return (MemoryMarshal.Cast<byte, float>(position.RawData.Span).ToArray(),
+                MemoryMarshal.Read<float>(weights.RawData.Span));
+        }
+    }
+
+    /// <summary>FP16 smoothed cross-entropy and momentum can continue across a spatial resize.</summary>
+    [TestMethod]
+    public void FfcvNumericsSurviveSpatialResize()
+    {
+        RequireDevice();
+        cuDeviceGet(out var device, 0).Ok();
+        if (device.GetArchitecture() < 80)
+        {
+            Assert.Inconclusive("FP16 vision training requires compute capability 8.0.");
+        }
+        var numerics = new VisionTrainingNumerics(0.1f, DynamicLossScaling: true);
+        using var state = new MemoryStream();
+        float[] scores = new float[6];
+        using (var trainer = Compile(4))
+        {
+            var pixels = Enumerable.Repeat(0.25f, 32).ToArray();
+            trainer.Predict(pixels, scores);
+            int[] labels = [0, 1];
+            var loss = 0d;
+            for (var n = 0; n < labels.Length; ++n)
+            {
+                var row = scores.AsSpan(3 * n, 3);
+                loss -= 0.9 * Math.Log(row[labels[n]]) +
+                    0.1 / 3 * (Math.Log(row[0]) + Math.Log(row[1]) + Math.Log(row[2]));
+            }
+            var metrics = trainer.Train(new VisionBatch(pixels, new float[] { 1, 0, 0, 0, 1, 0 }), 0.01f);
+            Assert.AreEqual(loss / labels.Length, metrics.Loss, 0.0001);
+            var updated = new float[scores.Length];
+            trainer.Predict(pixels, updated);
+            Assert.IsFalse(updated.SequenceEqual(scores));
+            trainer.SaveForResize(state);
+        }
+        using (var different = Compile(8, classes: 4))
+        {
+            state.Position = 0;
+            Assert.ThrowsExactly<InvalidDataException>(() => different.RestoreForResize(state));
+        }
+        using var resized = Compile(8);
+        state.Position = 0;
+        resized.RestoreForResize(state);
+        Assert.AreEqual(1, resized.Updates);
+        using var saved = new MemoryStream();
+        resized.SaveForResize(saved);
+        CollectionAssert.AreEqual(state.ToArray(), saved.ToArray());
+        var next = resized.Train(new VisionBatch(Images(128), new float[] { 0, 1, 0, 0, 0, 1 }), 0.01f);
+        Assert.IsTrue(double.IsFinite(next.Loss));
+        Assert.AreEqual(2, resized.Updates);
+
+        VisionTrainer Compile(int size, int classes = 3)
+        {
+            var output = VisionLayer.Input(1, size, size).MaxPool2D(3, 2, 1)
+                .Blur2D().GlobalAveragePool2D().Dense(classes);
+            return new VisionTrainer(output, 2, new Sgd(0.9f), VisionPrecision.Float16, numerics);
+        }
+    }
+
     /// <summary>Checks tiled attention and all three projected gradients against independent CPU attention.</summary>
     [TestMethod]
     [DataRow(VisionPrecision.Float32)]
@@ -154,11 +267,14 @@ public class VisionTrainerTests
         Assert.AreEqual(first, trainer.Train(batch, 0.005f));
     }
 
-    /// <summary>Checks blocked projection weights and input adjoints on incomplete sample tiles.</summary>
+    /// <summary>Checks blocked convolution weights and input adjoints on incomplete sample tiles.</summary>
     [TestMethod]
-    [DataRow(VisionPrecision.BFloat16)]
-    [DataRow(VisionPrecision.Float16)]
-    public void BlockedProjectionMatchesWarpTiles(VisionPrecision precision)
+    [DataRow(VisionPrecision.BFloat16, 1, 1)]
+    [DataRow(VisionPrecision.Float16, 1, 1)]
+    [DataRow(VisionPrecision.BFloat16, 3, 1)]
+    [DataRow(VisionPrecision.Float16, 3, 2)]
+    [DataRow(VisionPrecision.Float16, 7, 2)]
+    public void BlockedConvolutionMatchesWarpTiles(VisionPrecision precision, int kernel, int stride)
     {
         RequireDevice();
         cuDeviceGet(out var device, 0).Ok();
@@ -166,8 +282,17 @@ public class VisionTrainerTests
         {
             Assert.Inconclusive("Tensor Core projections require compute capability 8.0.");
         }
-        var input = VisionLayer.Input(128, 5, 7);
-        var model = input.PositionEmbedding().Conv2D(160, 1).GlobalAveragePool2D();
+        var phased = kernel == 3 && stride == 2;
+        var input = VisionLayer.Input(kernel == 7 ? 3 : kernel == 1 ? 128 : 64, phased ? 14 : 13, phased ? 16 : 15);
+        var features = kernel == 7 ? input : input.PositionEmbedding();
+        var convolved = features.Conv2D(160, kernel, stride, kernel / 2);
+        if (phased)
+        {
+            convolved = convolved.Plus(features.Conv2D(160, 1, stride));
+        }
+        var model = convolved.GlobalAveragePool2D();
+        Assert.IsTrue(new VisionPlan(model, true, VisionLoss.MeanSquaredError, new Sgd(), precision)
+            .Steps.Any(x => x.Blocked));
         using var blocked = new VisionTrainer(model, 5, new Sgd(), precision, VisionLoss.MeanSquaredError);
         using var baseline = new VisionTrainer(model, 5, new Sgd(), precision, VisionLoss.MeanSquaredError, fuse: false);
         foreach (var count in new[] { 5, 3, 5 })
@@ -180,6 +305,43 @@ public class VisionTrainerTests
             var actual = new float[targets.Length];
             blocked.Predict(images, actual);
             CollectionAssert.AreEqual(targets, actual);
+        }
+        AssertSgdParameters(baseline, blocked, phased ? 1e-7f : 0f);
+    }
+
+    /// <summary>Large stem batches keep weight updates correct when work is split differently.</summary>
+    [TestMethod]
+    public void BlockedStemWeightSplitsMatchWarpTiles()
+    {
+        RequireDevice();
+        cuDeviceGet(out var device, 0).Ok();
+        if (device.GetArchitecture() < 80)
+        {
+            Assert.Inconclusive("Tensor Core convolution requires compute capability 8.0.");
+        }
+        const int count = 160;
+        var input = VisionLayer.Input(3, 13, 15);
+        var model = input.Conv2D(64, 7, 2, 3).GlobalAveragePool2D();
+        using var baseline = new VisionTrainer(model, count, new Sgd(), VisionPrecision.Float16,
+            VisionLoss.MeanSquaredError, fuse: false);
+        using var blocked = new VisionTrainer(model, count, new Sgd(), VisionPrecision.Float16, VisionLoss.MeanSquaredError);
+        var batch = new VisionBatch(Images(count * input.Elements), Images(count * model.Elements));
+        Assert.AreEqual(baseline.Train(batch, 0.1f), blocked.Train(batch, 0.1f));
+        AssertSgdParameters(baseline, blocked, 1e-6f);
+    }
+
+    static void AssertSgdParameters(VisionTrainer baseline, VisionTrainer blocked, float tolerance)
+    {
+        using var expected = new MemoryStream();
+        using var actual = new MemoryStream();
+        baseline.Save(expected);
+        blocked.Save(actual);
+        var parameterBytes = blocked.ParameterCount * sizeof(float);
+        var expectedWeights = MemoryMarshal.Cast<byte, float>(expected.ToArray().AsSpan(^parameterBytes));
+        var actualWeights = MemoryMarshal.Cast<byte, float>(actual.ToArray().AsSpan(^parameterBytes));
+        for (var i = 0; i < expectedWeights.Length; ++i)
+        {
+            Assert.AreEqual(expectedWeights[i], actualWeights[i], tolerance);
         }
     }
 

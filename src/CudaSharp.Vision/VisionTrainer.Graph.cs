@@ -154,7 +154,9 @@ public sealed partial class VisionTrainer
                 DY = output.DY,
                 P = _metrics,
                 Aux = _mask,
-                Skip = sparse
+                Skip = sparse,
+                Rate = _numerics.LabelSmoothing,
+                Scratch = train ? _lossScale : default
             });
         }
         if (train)
@@ -163,8 +165,15 @@ public sealed partial class VisionTrainer
             {
                 var step = _plan.Steps[i];
                 var l = step.Layer;
+                var args = _args[i];
+                if (step.PackAdjoints)
+                {
+                    // Both backward products share the packed gradients after the weight partials.
+                    args.Aux = Offset(args.Scratch, step.TensorWeightScratch(n));
+                    Launch("pack_adjoints", Blocks(args.Count), args);
+                }
                 var headHandled = classifier && i == _args.Length - 1;
-                if (!headHandled && step.NeedsBackward && !LaunchSplitNorm(i, step, _args[i], "nb"))
+                if (!headHandled && step.NeedsBackward && !LaunchSplitNorm(i, step, args, "nb"))
                 {
                     var blocks = l.Op switch
                     {
@@ -175,10 +184,10 @@ public sealed partial class VisionTrainer
                         Operation.Concat => Blocks(Math.Max(_args[step.Source].Count, _args[step.Skip].Count)),
                         _ => Blocks(_args[step.Source].Count / step.InputTile)
                     };
-                    Launch($"b{i}", blocks, _args[i]);
+                    Launch($"b{i}", blocks, args);
                     if (l.Op == Operation.Attention)
                     {
-                        Launch($"kv{i}", blocks, _args[i]);
+                        Launch($"kv{i}", blocks, args);
                     }
                 }
                 if (step.HasWeightKernel)
@@ -190,23 +199,64 @@ public sealed partial class VisionTrainer
                             Operation.LayerNorm => l.Channels,
                             _ => Blocks(l.ParameterCount)
                         };
-                    Launch($"w{i}", blocks, _args[i]);
+                    Launch($"w{i}", blocks, args);
                     if (step.Tensor)
                     {
-                        Launch($"dw{i}", Blocks(l.WeightCount) + l.ParameterCount - l.WeightCount, _args[i]);
+                        Launch($"dw{i}", Blocks(l.WeightCount) + l.ParameterCount - l.WeightCount, args);
                     }
                 }
             }
-            Launch("update", Blocks(ParameterCount), new Args
+            if (_lossScale != default)
             {
-                Count = ParameterCount,
-                Control = _control,
-                P = _parameters,
-                DP = _gradients,
-                Aux = _optimizerState
-            });
+                Launch("scale_check", Blocks(ParameterCount), new Args
+                {
+                    Count = ParameterCount,
+                    DP = _gradients,
+                    Scratch = _lossScale
+                });
+            }
+            if (_numerics.ExcludeBatchNormFromDecay)
+            {
+                var start = 0;
+                foreach (var step in _plan.Steps)
+                {
+                    if (step.Layer.Op != Operation.BatchNorm)
+                    {
+                        continue;
+                    }
+                    Update(start, step.ParameterOffset - start);
+                    Update(step.ParameterOffset, step.Layer.ParameterCount, skipDecay: true);
+                    start = step.ParameterOffset + step.Layer.ParameterCount;
+                }
+                Update(start, ParameterCount - start);
+            }
+            else
+            {
+                Update(0, ParameterCount);
+            }
+            if (_lossScale != default)
+            {
+                Launch("scale_update", 1, new Args { Scratch = _lossScale });
+            }
         }
         cuMemcpyDtoHAsync_v2(result, _metrics, Bytes(2 * n), _stream).Ok();
+
+        void Update(int start, int count, bool skipDecay = false)
+        {
+            if (count != 0)
+            {
+                Launch("update", Blocks(count), new Args
+                {
+                    Count = count,
+                    Control = _control,
+                    P = Offset(_parameters, start),
+                    DP = Offset(_gradients, start),
+                    Aux = Offset(_optimizerState, start),
+                    Scratch = _lossScale,
+                    Training = skipDecay ? 1 : 0
+                });
+            }
+        }
 
         bool LaunchSplitNorm(int i, VisionPlan.Step step, Args args, string prefix)
         {

@@ -14,7 +14,9 @@ public enum ImageFormat
     /// <summary>One byte per value in CHW order, including single-channel grayscale.</summary>
     Planar8 = 2,
     /// <summary>Interleaved B, G, R bytes converted to B, G, R planes in the same order.</summary>
-    Bgr24 = 3
+    Bgr24 = 3,
+    /// <summary>Interleaved BGR bytes decoded to RGB planes with the ImageNet mean and standard deviation.</summary>
+    ImageNetBgr24 = 4
 }
 
 /// <summary>Contiguous images and one zero-based class index per image. No row padding.</summary>
@@ -103,7 +105,7 @@ public sealed class ImageDataset
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentNullException.ThrowIfNull(read);
-        if (!Enum.IsDefined(format) || (format == ImageFormat.Bgr24 && channels != 3))
+        if (!Enum.IsDefined(format) || (format is ImageFormat.Bgr24 or ImageFormat.ImageNetBgr24 && channels != 3))
         {
             throw new ArgumentException("Expected a valid format and compatible channel count.", nameof(format));
         }

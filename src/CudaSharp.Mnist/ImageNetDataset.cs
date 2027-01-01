@@ -151,11 +151,11 @@ sealed partial class ImageNetDataset
         return samples.ToArray();
     }
 
-    internal ImageDataset AsDataset(int size)
+    internal ImageDataset AsDataset(int size, ImageFormat format = ImageFormat.Bgr24)
     {
         return _samples[0].Group == null
-            ? new(Count, ImageFormat.Bgr24, 3, size, size, Read)
-            : new(Count, ImageFormat.Bgr24, 3, size, size, GroupSizes(_samples),
+            ? new(Count, format, 3, size, size, Read)
+            : new(Count, format, 3, size, size, GroupSizes(_samples),
                 order => _samples[0].Group!.Bitmaps == null
                     ? new ParquetImages(this, size, order)
                     : new BitmapImages(this, size, order));

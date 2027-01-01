@@ -68,6 +68,30 @@ public static class VisionModels
     /// <summary>Creates a residual classifier with an extra stage for Tiny ImageNet.</summary>
     public static VisionModule TinyImageNet(int classes) => Sequential(ConvPool(12), CifarResNet(classes));
 
+    /// <summary>Creates the ImageNet ResNet-18 with the fixed anti-aliasing filters used by FFCV.</summary>
+    /// <remarks>See <see href="https://github.com/libffcv/ffcv-imagenet"/> and the
+    /// <see href="https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html">CUDA convolution guide</see>.</remarks>
+    public static VisionModule FfcvResNet18(int classes) => input =>
+    {
+        var x = input.Conv2D(64, 7, 2, 3, bias: false).BatchNorm().ReLU().MaxPool2D(3, 2, 1);
+        foreach (var channels in new[] { 64, 128, 256, 512 })
+        {
+            var stride = x.Channels == channels ? 1 : 2;
+            x = Block(x, channels, stride);
+            x = Block(x, channels, 1);
+        }
+        return x.GlobalAveragePool2D().Dense(classes);
+
+        static VisionLayer Block(VisionLayer input, int channels, int stride)
+        {
+            var source = stride == 1 ? input : input.Blur2D();
+            var branch = source.Conv2D(channels, 3, stride, 1, bias: false).BatchNorm().ReLU()
+                .Conv2D(channels, 3, padding: 1, bias: false).BatchNorm();
+            var skip = stride == 1 ? input : source.Conv2D(channels, 1, stride, bias: false).BatchNorm();
+            return branch.Plus(skip).ReLU();
+        }
+    };
+
     /// <summary>Creates MobileNetV4 Conv Small with an input-dependent stem stride.</summary>
     public static VisionModule MobileNetV4Small(int classes, int divisor = 1) =>
         input => MobileNetV4Small(input, classes, divisor);

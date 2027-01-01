@@ -16,7 +16,7 @@ public sealed class VisionLayer
     internal enum Operation
     {
         Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add, Concat,
-        LayerNorm, PositionEmbedding, Attention, Gelu
+        LayerNorm, PositionEmbedding, Attention, Gelu, Blur
     }
 
     VisionLayer(Operation op, VisionLayer? input, int channels, int height, int width,
@@ -204,6 +204,29 @@ public sealed class VisionLayer
 
     /// <summary>Reduces non-overlapping square windows to their maxima, dropping incomplete edges.</summary>
     public VisionLayer MaxPool2D(int size = 2) => Pool(Operation.MaxPool, size);
+
+    /// <summary>Max-pools with an explicit stride and symmetric padding that does not participate in the maximum.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/operations/Resampling.html"/>.</remarks>
+    public VisionLayer MaxPool2D(int size, int stride, int padding)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(size);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(stride);
+        ArgumentOutOfRangeException.ThrowIfNegative(padding);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(padding, size / 2);
+        return new(Operation.MaxPool, this, Channels, Extent(Height), Extent(Width), size, size, stride, padding);
+
+        int Extent(int dim)
+        {
+            var available = checked(dim + 2 * padding - size);
+            ArgumentOutOfRangeException.ThrowIfNegative(available, nameof(size));
+            return available / stride + 1;
+        }
+    }
+
+    /// <summary>Applies a fixed, zero-padded, depthwise 3-by-3 binomial blur without downsampling.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html"/>.</remarks>
+    public VisionLayer Blur2D() =>
+        new(Operation.Blur, this, Channels, Height, Width, 3, 3, padding: 1, groups: Channels);
 
     /// <summary>Averages non-overlapping square windows, dropping incomplete edges.</summary>
     public VisionLayer AveragePool2D(int size = 2) => Pool(Operation.AveragePool, size);

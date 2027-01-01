@@ -53,6 +53,14 @@ public readonly record struct VisionEpoch(int Epoch, VisionMetrics Training, Vis
     public bool HasValidation => Validation.Samples != 0;
 }
 
+/// <summary>Optional classifier training numerics. Defaults preserve the standard Vision trainer behavior.</summary>
+/// <remarks>See <see href="https://docs.nvidia.com/deeplearning/performance/mixed-precision-training/index.html"/>.</remarks>
+public readonly record struct VisionTrainingNumerics(
+    float LabelSmoothing = 0, bool DynamicLossScaling = false, bool ExcludeBatchNormFromDecay = false,
+    bool FanOutInitialization = false)
+{
+}
+
 /// <summary>Single-caller trainer with reusable device buffers and shape-specialized CUDA graphs.</summary>
 /// <remarks>See <see href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html"/>.
 /// Supply the same preprocessing for training, prediction and ONNX inference.</remarks>
@@ -65,6 +73,8 @@ public sealed partial class VisionTrainer : IDisposable
     readonly CUmodule _module;
     readonly CUdeviceptr _parameters, _gradients, _optimizerState, _stats, _computeWeights, _scratch;
     readonly CUdeviceptr _control, _targets, _mask, _metrics;
+    readonly CUdeviceptr _lossScale;
+    readonly VisionTrainingNumerics _numerics;
     readonly IntPtr _hostLabels, _hostResult;
     IntPtr _hostImages;
     readonly Args[] _args;
@@ -115,6 +125,15 @@ public sealed partial class VisionTrainer : IDisposable
     /// <summary>Compiles the network with the specified optimizer and feature precision.</summary>
     public VisionTrainer(VisionLayer output, int batchSize, Optimizer optimizer, VisionPrecision precision,
         VisionLoss loss = VisionLoss.CrossEntropy, int seed = 42, int deviceOrdinal = 0, bool fuse = true)
+        : this(output, batchSize, optimizer, precision, default, loss, seed, deviceOrdinal, fuse)
+    {
+    }
+
+    /// <summary>Compiles the network with explicit training numerics, optimizer and feature precision.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/performance/mixed-precision-training/index.html"/>.</remarks>
+    public VisionTrainer(VisionLayer output, int batchSize, Optimizer optimizer, VisionPrecision precision,
+        VisionTrainingNumerics numerics, VisionLoss loss = VisionLoss.CrossEntropy,
+        int seed = 42, int deviceOrdinal = 0, bool fuse = true)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
@@ -122,7 +141,15 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new ArgumentException("Classification requires at least two logits and a valid loss.", nameof(loss));
         }
-        _plan = new(output, fuse, loss, optimizer, precision);
+        if (!(numerics.LabelSmoothing >= 0 && numerics.LabelSmoothing < 1) ||
+            (numerics.LabelSmoothing != 0 && loss != VisionLoss.CrossEntropy) ||
+            (numerics.DynamicLossScaling && precision != VisionPrecision.Float16) ||
+            ((numerics.DynamicLossScaling || numerics.ExcludeBatchNormFromDecay) && optimizer is not Sgd))
+        {
+            throw new ArgumentException("Expected valid smoothing and compatible SGD/mixed-precision settings.", nameof(numerics));
+        }
+        _numerics = numerics;
+        _plan = new(output, fuse, loss, optimizer, precision, numerics.LabelSmoothing == 0);
         _capacity = batchSize;
         Seed = seed;
         _args = new Args[_plan.Steps.Length];
@@ -135,15 +162,28 @@ public sealed partial class VisionTrainer : IDisposable
         {
             throw new NotSupportedException("16-bit vision training requires CUDA compute capability 8.0 or later.");
         }
-        var binary = Compile(_plan.Source(batchSize), arch);
+        var binary = Compile(_plan.Source(batchSize, numerics.DynamicLossScaling), arch);
         cuCtxCreate_v2(out _context, CUctx_flags.CU_CTX_SCHED_AUTO, device).Ok();
         try
         {
+            var gradients = _plan.GradientLayout();
+            var scratchSize = _plan.Steps.Max(s => s.ScratchSize(batchSize));
+            long floats = (long)ParameterCount * 2 + OptimizerStateSize + 2L * _plan.StatCount +
+                scratchSize + ControlSize + 2L * targetCount + 2L * batchSize + (numerics.DynamicLossScaling ? 3 : 0);
+            floats += gradients.Item2.Sum(size => (long)batchSize * size);
+            var features = _plan.UsesTensorCores ? (long)ParameterCount * sizeof(ushort) : 0;
+            foreach (var step in _plan.Steps)
+            {
+                var count = checked(batchSize * step.Output.Elements);
+                features += (long)count * FeatureBytes;
+                floats += AuxiliarySize(step, count);
+            }
+            CheckDeviceMemory(floats * sizeof(float) + features);
             cuStreamCreate(out _stream, 0).Ok();
             cuModuleLoadData(out _module, binary).Ok();
             _parameters = Allocate(ParameterCount);
             _computeWeights = _plan.UsesTensorCores ? Allocate(ParameterCount, sizeof(ushort)) : default;
-            _scratch = Allocate(_plan.Steps.Max(s => s.ScratchSize(batchSize)));
+            _scratch = Allocate(scratchSize);
             _gradients = Allocate(ParameterCount);
             _optimizerState = Allocate(OptimizerStateSize);
             _stats = Allocate(checked(2 * _plan.StatCount));
@@ -151,9 +191,14 @@ public sealed partial class VisionTrainer : IDisposable
             _targets = Offset(_control, ControlSize);
             _mask = Offset(_targets, targetCount);
             _metrics = Allocate(checked(2 * batchSize));
+            if (numerics.DynamicLossScaling)
+            {
+                _lossScale = Allocate(3);
+                Upload(_lossScale, [65536f, 0f, 0f]);
+            }
             cuMemAllocHost(out _hostLabels, Bytes(checked(ControlSize + 2 * targetCount))).Ok();
             cuMemAllocHost(out _hostResult, Bytes(Math.Max(targetCount, 2 * batchSize))).Ok();
-            Initialize(new Random(seed));
+            Initialize(new Random(seed), gradients);
             cuCtxPopCurrent(out _).Ok();
         }
         catch
@@ -198,11 +243,24 @@ public sealed partial class VisionTrainer : IDisposable
         }
     }
 
-    void Initialize(Random random)
+    static void CheckDeviceMemory(long required)
+    {
+        cuMemGetInfo(out var free, out _).Ok();
+        if ((ulong)required > free)
+        {
+            CUresult.CUDA_ERROR_OUT_OF_MEMORY.Ok();
+        }
+    }
+
+    int AuxiliarySize(VisionPlan.Step step, int count) => step.Output.Op == Operation.MaxPool
+        ? step.Fused ? (count - 1) / sizeof(float) + 1 : count
+        : step.Layer.Op is Operation.LayerNorm or Operation.Attention ? step.TokenStateSize(_capacity) : 0;
+
+    void Initialize(Random random, (int[] Slots, int[] Sizes) gradients)
     {
         var parameters = new float[ParameterCount];
         var stats = new float[2 * _plan.StatCount];
-        var (slots, sizes) = _plan.GradientLayout();
+        var (slots, sizes) = gradients;
         var adjoints = Array.ConvertAll(sizes, size => Allocate(checked(_capacity * size)));
         for (var i = 0; i < _args.Length; ++i)
         {
@@ -233,14 +291,7 @@ public sealed partial class VisionTrainer : IDisposable
             }
             a.Scratch = _scratch;
             a.DP = Offset(_gradients, step.ParameterOffset);
-            if (step.Output.Op == Operation.MaxPool)
-            {
-                a.Aux = Allocate(step.Fused ? (count - 1) / sizeof(float) + 1 : count);
-            }
-            if (l.Op is Operation.LayerNorm or Operation.Attention)
-            {
-                a.Aux = Allocate(step.TokenStateSize(_capacity));
-            }
+            a.Aux = Allocate(AuxiliarySize(step, count));
             var weights = parameters.AsSpan(step.ParameterOffset, l.WeightCount);
             if (l.Op == Operation.BatchNorm)
             {
@@ -255,9 +306,32 @@ public sealed partial class VisionTrainer : IDisposable
             else if (l.WeightCount != 0)
             {
                 var scale = l.Op == Operation.PositionEmbedding ? MathF.Sqrt(3f) * 0.02f : MathF.Sqrt(6f / l.FanIn);
-                foreach (ref var weight in weights)
+                if (_numerics.FanOutInitialization && l.Op == Operation.Conv)
                 {
-                    weight = (2 * random.NextSingle() - 1) * scale;
+                    var std = Math.Sqrt(2.0 / (l.Channels * l.KernelHeight * l.KernelWidth));
+                    for (var j = 0; j < weights.Length; j += 2)
+                    {
+                        var radius = std * Math.Sqrt(-2 * Math.Log(1 - random.NextDouble()));
+                        var angle = 2 * Math.PI * random.NextDouble();
+                        var (sin, cos) = Math.SinCos(angle);
+                        weights[j] = (float)(radius * cos);
+                        if (j + 1 < weights.Length)
+                        {
+                            weights[j + 1] = (float)(radius * sin);
+                        }
+                    }
+                }
+                else
+                {
+                    if (_numerics.FanOutInitialization && l.Op == Operation.Dense)
+                    {
+                        scale = 1f / MathF.Sqrt(l.FanIn);
+                        weights = parameters.AsSpan(step.ParameterOffset, l.ParameterCount);
+                    }
+                    foreach (ref var weight in weights)
+                    {
+                        weight = (2 * random.NextSingle() - 1) * scale;
+                    }
                 }
             }
         }
@@ -299,7 +373,7 @@ public sealed partial class VisionTrainer : IDisposable
         CopyPredictions(n, output);
     }
 
-    void CopyPredictions(int n, Span<float> output)
+    void CopyPredictions(int n, Span<float> output, bool probabilities = true)
     {
         if (Precision == VisionPrecision.Float32)
         {
@@ -315,7 +389,7 @@ public sealed partial class VisionTrainer : IDisposable
                     : BitConverter.Int32BitsToSingle(bits[i] << 16);
             }
         }
-        if (_plan.Loss == VisionLoss.CrossEntropy)
+        if (probabilities && _plan.Loss == VisionLoss.CrossEntropy)
         {
             for (var i = 0; i < n; ++i)
             {
