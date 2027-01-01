@@ -8,6 +8,26 @@ namespace CudaSharp.Mnist.Test;
 [TestClass]
 public sealed class TrainingOptionsTests
 {
+    /// <summary>The reference recipe is the default and probes do not change its learning-rate schedule.</summary>
+    [TestMethod]
+    public void FfcvRecipeDefaultsAndSchedule()
+    {
+        var options = Program.ParseFfcv(["--ffcv-resnet18", "--data-dir", "data"]);
+        Assert.AreEqual(1024, options.Batch);
+        Assert.AreEqual(VisionPrecision.Float16, options.Precision);
+        Assert.IsNull(options.ProbeSteps);
+        Assert.ThrowsExactly<ArgumentException>(() => Program.ParseFfcv(
+            ["--ffcv-resnet18", "--data-dir", "data", "--probe-size", "192"]));
+        var smoke = Program.ParseFfcv(["--ffcv-resnet18", "--data-dir", "data", "--probe-steps", "2", "--smoke"]);
+        Assert.IsTrue(smoke.Smoke);
+        Assert.AreEqual(2, smoke.ProbeSteps);
+        const int batches = 1251;
+        Assert.AreEqual(0.00005f, Program.FfcvLearningRate(0, batches, 0.5f));
+        Assert.AreEqual(0.5f, Program.FfcvLearningRate(2 * batches, batches, 0.5f));
+        Assert.AreEqual(1f / 7, Program.FfcvLearningRate(12 * batches, batches, 0.5f));
+        Assert.AreEqual(0f, Program.FfcvLearningRate(16 * batches, batches, 0.5f));
+    }
+
     /// <summary>Precision is independent of the selected dataset and model.</summary>
     [TestMethod]
     [DataRow("fp32", VisionPrecision.Float32)]
@@ -97,6 +117,24 @@ public sealed class TrainingOptionsTests
         Assert.IsTrue(options.ReplayHard);
         Assert.AreEqual(0, options.ValidationSize);
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--samples-per-epoch", "0"]));
+    }
+
+    /// <summary>Supports a full first epoch and uniform fresh draws with an explicit replay share.</summary>
+    [TestMethod]
+    public void ConfiguresSamplingExperiment()
+    {
+        var options = TrainingOptions.Parse(["--epochs", "16", "--samples-per-epoch", "1000",
+            "--full-first-epoch", "--uniform-sampling", "--replay-fraction", "0.4", "--train-score-epochs", "3"]);
+        Assert.AreEqual(0.4, options.ReplayFraction);
+        Assert.IsTrue(options.FullFirstEpoch);
+        Assert.IsTrue(options.UniformSampling);
+        Assert.AreEqual(3, options.TrainScoreEpochs);
+        Assert.IsFalse(TrainingOptions.Parse(["--replay-fraction", "0"]).ReplayHard);
+        Assert.AreEqual(0.2, TrainingOptions.Parse(["--replay-hard"]).ReplayFraction);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--replay-fraction", "1"]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--replay-fraction", "NaN"]));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => TrainingOptions.Parse(["--train-score-epochs", "2"]));
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--replay-hard", "--replay-fraction", "0"]));
     }
 
     /// <summary>Early stopping cannot implicitly use a test split for selection.</summary>

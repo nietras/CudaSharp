@@ -28,23 +28,35 @@ public partial class Program
         var training = new ImageTraining(trainer, train);
         var prepared = Stopwatch.GetTimestamp();
         var fit = options.Fit;
+        var count = options.SamplesPerEpoch ?? train.Count;
+        var firstCount = options.FullFirstEpoch ? train.Count : count;
         Console.WriteLine($"{data.Name} {options.Model.Name} {train.Format}, {trainer.ParameterCount:N0} parameters, " +
             $"batch {options.BatchSize}, {trainer.Precision}, fusion {options.Fuse}, {options.Optimizer}, " +
             $"peak LR {fit.PeakRate}, decay {fit.WeightDecay}, seed {trainer.Seed}");
         if (options.OneCycle)
         {
-            var batches = training.UpdatesFor(options.SamplesPerEpoch ?? train.Count);
-            var cycle = TrainingSchedules.OneCycle(fit.PeakRate!.Value, checked(fit.Epochs * batches),
+            var updates = checked(training.UpdatesFor(firstCount) + (fit.Epochs - 1) * training.UpdatesFor(count));
+            var cycle = TrainingSchedules.OneCycle(fit.PeakRate!.Value, updates,
                 trainer.Updates, weightDecay: fit.WeightDecay);
             fit = new ImageFitOptions(fit.Epochs, cycle) { Augmentation = fit.Augmentation, Patience = fit.Patience };
             Console.WriteLine("One Cycle: 30% cosine rise, inverse momentum 0.95 -> 0.85 -> 0.95");
         }
-        if (options.ReplayHard || options.SamplesPerEpoch.HasValue)
+        if (options.ReplayHard || options.SamplesPerEpoch.HasValue || options.UniformSampling)
         {
-            var count = options.SamplesPerEpoch ?? train.Count;
-            var sampler = options.ReplayHard ? ImageSamplers.ReplayHard(samplesPerEpoch: count) : ImageSamplers.Subset(count);
-            fit = fit with { Sampler = sampler, GroupLocalSampling = options.Dataset.IsImageNet() && count < train.Count };
-            Console.WriteLine($"Training draws per epoch: {count:N0}, hard replay: {options.ReplayHard}");
+            var sampler = options.ReplayHard
+                ? ImageSamplers.ReplayHard(options.ReplayFraction, samplesPerEpoch: count)
+                : ImageSamplers.Subset(count);
+            var groupLocal = !options.UniformSampling && options.Dataset.IsImageNet() && count < train.Count;
+            fit = fit with
+            {
+                Sampler = SelectDraws,
+                GroupLocalSampling = groupLocal
+            };
+            Console.WriteLine($"Training draws: {firstCount:N0} in epoch one, {count:N0} thereafter, " +
+                $"hard replay: {options.ReplayFraction:P0}, fresh sampling: {(groupLocal ? "group-local" : "uniform")}");
+
+            int SelectDraws(EpochContext epoch, Random random, ReadOnlySpan<ImageSample> previous, Span<int> order) =>
+                epoch.Epoch == 1 && options.FullFirstEpoch ? firstCount : sampler(epoch, random, previous, order);
         }
         if (fit.Augmentation != default)
         {
@@ -87,6 +99,12 @@ public partial class Program
             if (epoch.HasValidation)
             {
                 Score(data.SplitName, epoch.Validation, training.LastValidationDuration);
+            }
+            if (epoch.Epoch <= options.TrainScoreEpochs)
+            {
+                var scoreStart = Stopwatch.GetTimestamp();
+                var result = trainer.EvaluateImages(train);
+                Score("Training split (inference)", result, Stopwatch.GetElapsedTime(scoreStart));
             }
         }
 

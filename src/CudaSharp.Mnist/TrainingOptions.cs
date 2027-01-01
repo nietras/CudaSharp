@@ -18,14 +18,19 @@ static class DatasetKinds
 sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFormat Format,
     ImageFitOptions Fit, int BatchSize, Optimizer Optimizer, int Seed, bool Fuse,
     int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save, bool OneCycle,
-    int? SamplesPerEpoch, bool ReplayHard, string? BitmapCache, int BitmapSize, VisionPrecision Precision)
+    int? SamplesPerEpoch, double ReplayFraction, bool FullFirstEpoch, bool UniformSampling,
+    int TrainScoreEpochs, string? BitmapCache, int BitmapSize, VisionPrecision Precision)
 {
+    internal bool ReplayHard => ReplayFraction > 0;
+
     internal const string Help = """
         --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
                 [--network compact|fast-mnist|fashion|airbench|resnet|mobile|vit-tiny|vit-small]
                 [--bit1] [--epochs N] [--batch-size N] [--lr RATE] [--seed N] [--deterministic] [--augment]
                 [--optimizer adamw|sgd|nesterov] [--momentum RATE | --one-cycle] [--weight-decay RATE]
-                [--samples-per-epoch N] [--replay-hard] [--validation-size N] [--best] [--patience N]
+                [--samples-per-epoch N] [--full-first-epoch] [--uniform-sampling]
+                [--replay-hard | --replay-fraction FRACTION] [--validation-size N] [--best] [--patience N]
+                [--train-score-epochs N]
                 [--data-dir PATH] [--image-size N] [--bitmap-cache PATH [--bitmap-size N]]
                 [--precision fp32|bf16|fp16] [--save MODEL.onnx] [--unfused]
         Default: one shuffled compact MNIST epoch, 8-bit grayscale, batch 160, peak AdamW rate 0.012.
@@ -43,9 +48,14 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         with the same data, seed, settings, GPU and software. --deterministic is accepted for compatibility.
         --augment adds random horizontal flips and reflected crops to CIFAR and Tiny ImageNet training.
         --samples-per-epoch draws a shuffled training subset without reducing evaluation coverage.
+        --full-first-epoch applies the draw budget only after the first epoch.
         On ImageNet Parquet, fresh draws use a random window of shuffled groups to limit reads.
         Images have equal selection probability but draws are correlated; use mixed-class shards.
+        --uniform-sampling selects fresh draws uniformly without replacement, then groups them for reading.
         --replay-hard replaces 20% of draws after epoch one with the highest-loss of four prior draws.
+        --replay-fraction sets that fraction in [0, 1); zero uses only fresh draws.
+        --train-score-epochs scores the full training split in inference mode for the first N epochs.
+        Training scores never select checkpoints and do not supply sampler feedback.
         --data-dir selects a cache directory dedicated to the chosen dataset.
         ImageNet accepts Hugging Face ILSVRC/imagenet-1k Parquet shards in --data-dir or its data subfolder.
         Parquet training shuffles row groups, then images within each group. By default no extraction.
@@ -83,7 +93,10 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         var best = false;
         var augment = false;
         var oneCycle = false;
-        var replayHard = false;
+        var fullFirstEpoch = false;
+        var uniformSampling = false;
+        var trainScoreEpochs = 0;
+        double? replayFraction = null;
         var precision = VisionPrecision.Float32;
         for (var i = 0; i < args.Length; ++i)
         {
@@ -96,7 +109,11 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 case "--augment": augment = true; break;
                 case "--one-cycle": oneCycle = true; break;
                 case "--samples-per-epoch": samples = Integer(); break;
-                case "--replay-hard": replayHard = true; break;
+                case "--full-first-epoch": fullFirstEpoch = true; break;
+                case "--uniform-sampling": uniformSampling = true; break;
+                case "--train-score-epochs": trainScoreEpochs = Integer(); break;
+                case "--replay-hard": SetReplayFraction(0.2); break;
+                case "--replay-fraction": SetReplayFraction(double.Parse(Value(), CultureInfo.InvariantCulture)); break;
                 case "--precision":
                     precision = Value().ToLowerInvariant() switch
                     {
@@ -130,6 +147,19 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             string Value() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"Missing value for {args[i]}");
             int Integer() => int.Parse(Value(), CultureInfo.InvariantCulture);
             float Number() => float.Parse(Value(), CultureInfo.InvariantCulture);
+
+            void SetReplayFraction(double fraction)
+            {
+                if (replayFraction.HasValue)
+                {
+                    throw new ArgumentException("Specify just one replay option.");
+                }
+                if (!(fraction >= 0 && fraction < 1))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(fraction), "Replay fraction must be in [0, 1).");
+                }
+                replayFraction = fraction;
+            }
         }
         var model = TrainingPreset.Resolve(dataset, network);
         if (oneCycle && momentum != null)
@@ -149,6 +179,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         {
             throw new ArgumentOutOfRangeException(nameof(samples));
         }
+        ArgumentOutOfRangeException.ThrowIfNegative(trainScoreEpochs);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(trainScoreEpochs, epochs);
         var fit = new ImageFitOptions(epochs, rate ?? model.PeakRate)
         {
             WeightDecay = decay ?? (optimizer is AdamW ? model.WeightDecay : 0),
@@ -191,8 +223,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             _ => ImageFormat.Planar8
         };
         return new(dataset, model, format, fit, batchSize, optimizer, seed, fuse,
-            validation, best, size ?? 224, directory, save, oneCycle, samples, replayHard, bitmapCache, bitmapSize ?? 256,
-            precision);
+            validation, best, size ?? 224, directory, save, oneCycle, samples, replayFraction ?? 0,
+            fullFirstEpoch, uniformSampling, trainScoreEpochs, bitmapCache, bitmapSize ?? 256, precision);
     }
 
     static DatasetKind ParseDataset(string name) => name.ToLowerInvariant() switch

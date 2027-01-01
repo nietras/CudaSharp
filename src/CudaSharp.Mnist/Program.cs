@@ -31,6 +31,8 @@ public partial class Program
             args.Contains("--network") || args.Contains("--best") || args.Contains("--patience") ||
             args.Contains("--bitmap-cache") || args.Contains("--bitmap-size") || args.Contains("--precision") ||
             args.Contains("--one-cycle") || args.Contains("--samples-per-epoch") || args.Contains("--replay-hard") ||
+            args.Contains("--replay-fraction") || args.Contains("--full-first-epoch") ||
+            args.Contains("--uniform-sampling") || args.Contains("--train-score-epochs") ||
             args.Contains("--optimizer") || args.Contains("--deterministic") || args.Contains("--augment") ||
             args.Contains("--weight-decay") || args.Contains("--momentum") || args.Contains("--seed") || args.Contains("--help"))
         {
