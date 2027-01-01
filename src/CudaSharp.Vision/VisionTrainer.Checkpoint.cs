@@ -15,7 +15,7 @@ public sealed partial class VisionTrainer
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(destination);
         using var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true);
-        var version = _beta1Product.HasValue ? ScheduledAdam : FixedVersion;
+        var version = _beta1Product.HasValue ? ScheduledVersion : FixedVersion;
         writer.Write(version);
         writer.Write(Description(version));
         writer.Write(Updates);
@@ -48,7 +48,7 @@ public sealed partial class VisionTrainer
         ArgumentNullException.ThrowIfNull(source);
         using var reader = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
         var version = reader.ReadString();
-        var scheduled = version == ScheduledAdam && Optimizer is AdamW;
+        var scheduled = version == ScheduledVersion && Optimizer is AdamW;
         if (!scheduled && version != FixedVersion)
         {
             throw new InvalidDataException("Checkpoint optimizer or format does not match.");
@@ -104,8 +104,11 @@ public sealed partial class VisionTrainer
 
     const string DefaultAdam = "CudaSharp.Vision/1";
     const string ScheduledAdam = "CudaSharp.Vision/3";
-    string FixedVersion => Optimizer is AdamW { Beta1: 0.9, Beta2: 0.999, Epsilon: 1e-8f }
-        ? DefaultAdam : "CudaSharp.Vision/2";
+    const string CustomNormalization = "CudaSharp.Vision/4";
+    const string ScheduledCustomNormalization = "CudaSharp.Vision/5";
+    string FixedVersion => _plan.HasCustomBatchNorm ? CustomNormalization :
+        Optimizer is AdamW { Beta1: 0.9, Beta2: 0.999, Epsilon: 1e-8f } ? DefaultAdam : "CudaSharp.Vision/2";
+    string ScheduledVersion => _plan.HasCustomBatchNorm ? ScheduledCustomNormalization : ScheduledAdam;
 
     byte[] Description(string version)
     {
@@ -148,6 +151,10 @@ public sealed partial class VisionTrainer
             writer.Write(l.Groups);
             writer.Write(l.ParameterCount);
             writer.Write(l.Rate);
+            if (version is CustomNormalization or ScheduledCustomNormalization && l.Op == VisionLayer.Operation.BatchNorm)
+            {
+                writer.Write(l.Epsilon);
+            }
         }
         return stream.ToArray();
     }

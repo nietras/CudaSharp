@@ -464,9 +464,10 @@ static class VisionKernels
             }
         };
 
-        template<int C, int Area, int Tile, bool Add, Op Activation> struct Norm {
+        template<int C, int Area, int Tile, unsigned Epsilon, bool Add, Op Activation> struct Norm {
             static __device__ int pos(int c, int j) { return (j/Area*C+c)*Area+j%Area; }
             static __device__ int tileEnd(Args a, int begin) { return begin+min(Tile, a.n*Area-begin); }
+            static __device__ float inverseStdDev(float variance) { return rsqrtf(variance+__uint_as_float(Epsilon)); }
             static __device__ float2 moments(Args a, int c, int begin, int end) {
                 float s = 0.f;
                 #pragma unroll 4
@@ -533,10 +534,10 @@ static class VisionKernels
                     float2 stats = moments(a, c, 0, m);
                     mean = stats.x;
                     float var = stats.y/m;
-                    inv = rsqrtf(var+1.e-5f);
+                    inv = inverseStdDev(var);
                     saveStats(a, c, mean, var, inv);
                 } else {
-                    inv = rsqrtf(a.aux[C+c]+1.e-5f);
+                    inv = inverseStdDev(a.aux[C+c]);
                 }
                 apply(a, c, 0, m, mean, inv);
             }
@@ -565,7 +566,7 @@ static class VisionKernels
                     s += p.y+d*d*min(Tile, m-t*Tile);
                 }
                 float var = sum(s)/m;
-                saveStats(a, c, mean, var, rsqrtf(var+1.e-5f));
+                saveStats(a, c, mean, var, inverseStdDev(var));
             }
             static __device__ void forwardApply(Args a) {
                 int c = blockIdx.x/a.count, begin = blockIdx.x%a.count*Tile;

@@ -74,6 +74,7 @@ public static class VisionModels
 
     /// <summary>MobileNetV4 Conv Small with configurable channel divisor and a stride-one first
     /// stage on tiny images. See <see href="https://arxiv.org/abs/2404.10518"/>.</summary>
+    /// <remarks>Depthwise normalization uses a larger epsilon to limit amplification of rarely active channels.</remarks>
     public static VisionLayer MobileNetV4Small(VisionLayer input, int classes, int divisor = 1)
     {
         if (divisor is not (1 or 2 or 4))
@@ -93,25 +94,30 @@ public static class VisionModels
         x = Bottleneck(x, 128, 4, 0, 3);
         x = Bottleneck(x, 128, 4, 0, 3);
         x = Conv(x, 960, 1, 1).GlobalAveragePool2D();
-        return x.Dense(1280 / divisor, bias: false).BatchNorm().ReLU().Dense(classes);
+        return Normalize(x.Dense(1280 / divisor, bias: false)).ReLU().Dense(classes);
 
         VisionLayer Conv(VisionLayer from, int channels, int kernel, int stride) =>
-            from.Conv2D(channels / divisor, kernel, stride, kernel / 2, bias: false).BatchNorm().ReLU();
+            Normalize(from.Conv2D(channels / divisor, kernel, stride, kernel / 2, bias: false)).ReLU();
 
         VisionLayer Bottleneck(VisionLayer from, int channels, int expansion, int first, int middle, int stride = 1)
         {
             var branch = first == 0 ? from : Depthwise(from, first, 1);
-            branch = branch.Conv2D(from.Channels * expansion, 1, bias: false).BatchNorm().ReLU();
+            branch = Normalize(branch.Conv2D(from.Channels * expansion, 1, bias: false)).ReLU();
             if (middle != 0)
             {
                 branch = Depthwise(branch, middle, stride).ReLU();
             }
-            branch = branch.Conv2D(channels / divisor, 1, bias: false).BatchNorm();
+            branch = Normalize(branch.Conv2D(channels / divisor, 1, bias: false));
             return stride == 1 && from.Channels == branch.Channels ? branch.Plus(from) : branch;
         }
 
+        // Sparse depthwise channels can have near-zero running variance, even when they fire at inference.
         static VisionLayer Depthwise(VisionLayer from, int kernel, int stride) =>
-            from.Conv2D(from.Channels, kernel, stride, kernel / 2, groups: from.Channels, bias: false).BatchNorm();
+            Normalize(from.Conv2D(from.Channels, kernel, stride, kernel / 2, groups: from.Channels, bias: false),
+                epsilon: 0.1f);
+
+        static VisionLayer Normalize(VisionLayer layer, float epsilon = 0.001f) =>
+            layer.BatchNorm(updateRate: 0.01f, epsilon);
     }
 
     /// <summary>The <see href="https://github.com/tuomaso/train_mnist_fast"/> one-epoch CNN.</summary>

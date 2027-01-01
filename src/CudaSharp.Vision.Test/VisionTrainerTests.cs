@@ -394,14 +394,14 @@ public class VisionTrainerTests
 
     /// <summary>Checks split moments and affine gradients on nonuniform samples and an incomplete tile.</summary>
     [TestMethod]
-    [DataRow(4)]
-    [DataRow(5)]
-    public void SplitBatchNormMatchesCpu(int count)
+    [DataRow(4, 1e-5f)]
+    [DataRow(5, 0.1f)]
+    public void SplitBatchNormMatchesCpu(int count, float epsilon)
     {
         RequireDevice();
         const int area = 61 * 71;
         const float rate = 0.05f;
-        var network = VisionLayer.Input(1, 61, 71).BatchNorm(1f).ReLU().GlobalAveragePool2D();
+        var network = VisionLayer.Input(1, 61, 71).BatchNorm(1f, epsilon).ReLU().GlobalAveragePool2D();
         using var trainer = new VisionTrainer(network, 5, new Sgd(), VisionLoss.MeanSquaredError);
         var images = new float[count * area];
         var targets = new float[count];
@@ -415,7 +415,7 @@ public class VisionTrainerTests
         }
         var mean = images.Average(x => (double)x);
         var variance = images.Average(x => (x - mean) * (x - mean));
-        var inverseStdDev = 1 / Math.Sqrt(variance + 1e-5);
+        var inverseStdDev = 1 / Math.Sqrt(variance + epsilon);
         var batch = new VisionBatch(images, targets);
         var predictions = new float[count];
         var loss = 0.0;
@@ -463,6 +463,40 @@ public class VisionTrainerTests
             }
             return (sum / area, (double)active / area);
         }
+    }
+
+    /// <summary>Near-constant channels use the same epsilon in CUDA, ONNX and resumed training.</summary>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void BatchNormEpsilonSurvivesExportAndRestore(bool scheduled)
+    {
+        RequireDevice();
+        const float epsilon = 0.001f;
+        var input = VisionLayer.Input(1, 1, 1);
+        var model = input.BatchNorm(1f, epsilon);
+        using var trainer = new VisionTrainer(model, 1, VisionLoss.MeanSquaredError);
+        var parameters = new TrainingParameters(0.01f, Momentum: scheduled ? 0.8 : null);
+        trainer.Train(new VisionBatch(new float[] { 1 }, new float[] { 0 }), parameters);
+        float[] images = [1.01f];
+        var output = new float[1];
+        trainer.Predict(images, output);
+        Assert.AreEqual((images[0] - 1) / MathF.Sqrt(epsilon), output[0], 1e-6f);
+        CheckOnnx(trainer, images, 1, 1, 1, 1);
+
+        using var state = new MemoryStream();
+        trainer.Save(state);
+        state.Position = 0;
+        using var restored = new VisionTrainer(model, 1, VisionLoss.MeanSquaredError);
+        restored.Restore(state);
+        var expected = output[0];
+        restored.Predict(images, output);
+        Assert.AreEqual(expected, output[0]);
+
+        var different = input.BatchNorm(1f, 0.01f);
+        using var incompatible = new VisionTrainer(different, 1, VisionLoss.MeanSquaredError);
+        state.Position = 0;
+        Assert.ThrowsExactly<InvalidDataException>(() => incompatible.Restore(state));
     }
 
     /// <summary>Checks the residual adjoint, absolute error and AdamW against scalar CPU updates.</summary>

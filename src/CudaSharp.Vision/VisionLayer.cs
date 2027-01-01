@@ -9,6 +9,8 @@ namespace CudaSharp.Vision;
 /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html"/>.</remarks>
 public sealed class VisionLayer
 {
+    internal const float DefaultBatchNormEpsilon = 1e-5f;
+
     internal enum Operation
     {
         Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add, Concat
@@ -16,7 +18,7 @@ public sealed class VisionLayer
 
     VisionLayer(Operation op, VisionLayer? input, int channels, int height, int width,
         int kernelHeight = 1, int kernelWidth = 1, int stride = 1, int padding = 0, int groups = 1,
-        bool bias = false, float rate = 0, VisionLayer? skip = null)
+        bool bias = false, float rate = 0, VisionLayer? skip = null, float epsilon = DefaultBatchNormEpsilon)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channels);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
@@ -34,6 +36,7 @@ public sealed class VisionLayer
         Padding = padding;
         Groups = groups;
         Rate = rate;
+        Epsilon = epsilon;
         FanIn = op switch
         {
             Operation.Conv => checked(input!.Channels / groups * kernelHeight * kernelWidth),
@@ -59,6 +62,7 @@ public sealed class VisionLayer
     internal int Padding { get; }
     internal int Groups { get; }
     internal float Rate { get; }
+    internal float Epsilon { get; }
     internal int FanIn { get; }
     internal int WeightCount { get; }
 
@@ -132,13 +136,20 @@ public sealed class VisionLayer
     public VisionLayer Dense(int outputs, bool bias = true) => new(Operation.Dense, this, outputs, 1, 1, bias: bias);
 
     /// <summary>Normalizes each channel over the batch and spatial axes; inference uses moving statistics.</summary>
-    public VisionLayer BatchNorm(float updateRate = 0.1f)
+    public VisionLayer BatchNorm(float updateRate = 0.1f) => BatchNorm(updateRate, DefaultBatchNormEpsilon);
+
+    /// <summary>Normalizes each channel using a positive epsilon added to the variance.</summary>
+    public VisionLayer BatchNorm(float updateRate, float epsilon)
     {
         if (!(updateRate > 0 && updateRate <= 1))
         {
             throw new ArgumentOutOfRangeException(nameof(updateRate));
         }
-        return new(Operation.BatchNorm, this, Channels, Height, Width, bias: true, rate: updateRate);
+        if (!(epsilon > 0) || !float.IsFinite(epsilon))
+        {
+            throw new ArgumentOutOfRangeException(nameof(epsilon));
+        }
+        return new(Operation.BatchNorm, this, Channels, Height, Width, bias: true, rate: updateRate, epsilon: epsilon);
     }
 
     /// <summary>Applies the rectified linear activation.</summary>

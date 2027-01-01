@@ -138,6 +138,7 @@ sealed class VisionPlan
     public Optimizer Optimizer { get; }
     public int ParameterCount { get; }
     public int StatCount { get; }
+    public bool HasCustomBatchNorm => Layers.Any(l => l.Epsilon != DefaultBatchNormEpsilon);
     public bool FuseClassifier { get; }
     public bool UsesTensorCores => Steps.Any(s => s.Tensor);
 
@@ -205,7 +206,8 @@ sealed class VisionPlan
                     $"{l.KernelWidth},{l.Stride},{l.Padding},{l.Groups},{bias},{(step.Fused ? 2 : 1)}," +
                     $"{(step.Fused && y.Source == l ? 0 : 1)},{add},{step.InputTile},{step.OutputTile}>",
                 Operation.Dense => $"Dense<{x.Elements},{y.Elements},{bias},{add}>",
-                Operation.BatchNorm => $"Norm<{x.Channels},{step.Area},{NormTileSize},{add}," +
+                Operation.BatchNorm => $"Norm<{x.Channels},{step.Area},{NormTileSize}," +
+                    $"{BitConverter.SingleToUInt32Bits(l.Epsilon)}u,{add}," +
                     $"{(step.Fused ? y.Op.ToString() : "Identity")}>",
                 Operation.Concat => $"Concat<{x.Elements},{l.Skip!.Elements},{add},{addSkip}>",
                 Operation.MaxPool or Operation.AveragePool =>

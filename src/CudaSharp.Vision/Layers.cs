@@ -118,6 +118,9 @@ public static class Layers
     /// <summary>Normalizes each channel with moving statistics for inference.</summary>
     public static VisionModule BatchNorm(float updateRate = 0.1f) => x => x.BatchNorm(updateRate);
 
+    /// <summary>Normalizes each channel using a positive epsilon added to the variance.</summary>
+    public static VisionModule BatchNorm(float updateRate, float epsilon) => x => x.BatchNorm(updateRate, epsilon);
+
     /// <summary>Applies rectified linear activation.</summary>
     public static VisionModule ReLU() => static x => x.ReLU();
 

@@ -75,11 +75,12 @@ public sealed partial class VisionTrainer
                     }
                     break;
                 case Operation.BatchNorm:
-                    Node("BatchNormalization", y, x,
+                    var norm = Node("BatchNormalization", y, x,
                         Tensor(y + ".scale", parameters, p, c, [c]),
                         Tensor(y + ".offset", parameters, p + c, c, [c]),
                         Tensor(y + ".mean", stats, s, c, [c]),
                         Tensor(y + ".variance", stats, s + c, c, [c]));
+                    norm.Attribute.Add(new AttributeProto { Name = "epsilon", Type = AttributeType.Float, F = layer.Epsilon });
                     s += 4 * c;
                     break;
                 case Operation.AveragePool:
