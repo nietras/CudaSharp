@@ -49,9 +49,84 @@ public sealed class ImageNetDatasetTests : IDisposable
         }
     }
 
+    /// <summary>Cached pixels match pre-resized BGR images with and without seeded per-draw transforms.</summary>
+    [TestMethod]
+    public async Task DownsamplesOnceAndPreservesSeededCrops()
+    {
+        var root = _directory.FullName;
+        var cache = Path.Combine(root, "bitmaps");
+        var reference = _directory.CreateSubdirectory("reference").FullName;
+        using var image = new Mat(24, 36, MatType.CV_8UC3, new Scalar(12, 34, 56));
+        using var stripe = image.SubMat(new Rect(4, 3, 12, 16));
+        stripe.SetTo(new Scalar(47, 133, 200));
+        using var resized = new Mat();
+        Cv2.Resize(image, resized, new Size(12, 8), 0, 0, InterpolationFlags.Area);
+        foreach (var split in new[] { "train", "validation" })
+        {
+            var file = $"{split}-00000-of-00001.parquet";
+            await WriteParquet(Path.Combine(root, file),
+                ([image.ImEncode(".png")], ["a"], [0]), ([Image(123)], ["b"], [1]));
+            await WriteParquet(Path.Combine(reference, file),
+                ([resized.ImEncode(".png")], ["a"], [0]), ([Image(123)], ["b"], [1]));
+        }
+        var expected = await ImageNetDataset.OpenAsync(reference, 0, DatasetKind.ImageNet);
+        var actual = await ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet, cache, 8);
+        int[] order = [0, 0, 0, 0];
+        var pixels = new byte[order.Length * 7 * 7 * 3];
+        var baseline = new byte[pixels.Length];
+        var labels = new int[order.Length];
+        expected.Train.AsDataset(7).ReadBatch(order, baseline, labels, new Random(73));
+        actual.Train.AsDataset(7).ReadBatch(order, pixels, labels, new Random(73));
+        CollectionAssert.AreEqual(baseline, pixels);
+        actual.Train.AsDataset(7).ReadBatch(order, pixels, labels, new Random(74));
+        CollectionAssert.AreNotEqual(baseline, pixels);
+        expected.Validation.AsDataset(7).ReadBatch(order, baseline, labels);
+        actual.Validation.AsDataset(7).ReadBatch(order, pixels, labels);
+        CollectionAssert.AreEqual(baseline, pixels);
+        var shard = Directory.GetFiles(cache, "train-*.bgr24", SearchOption.AllDirectories).Single();
+        var timestamp = File.GetLastWriteTimeUtc(shard);
+        var reopened = await ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet, cache, 8);
+        Assert.AreEqual(timestamp, File.GetLastWriteTimeUtc(shard));
+        reopened.Train.AsDataset(7).ReadBatch(new[] { 1, 0, 1, 1 }, pixels, labels);
+        CollectionAssert.AreEqual(new[] { 1, 0, 1, 1 }, labels);
+        Assert.AreEqual(123, pixels[0], 3);
+        using (var output = File.OpenWrite(shard))
+        {
+            output.SetLength(output.Length - 1);
+        }
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet, cache, 8));
+    }
+
+    /// <summary>Holdouts reuse the original shard coordinates, but a changed source invalidates the cache.</summary>
+    [TestMethod]
+    public async Task CachedHoldoutKeepsSourceRowsAndRejectsStaleShards()
+    {
+        var root = _directory.FullName;
+        var cache = Path.Combine(root, "cache");
+        var source = Path.Combine(root, "train-00000-of-00001.parquet");
+        await WriteParquet(source, 30);
+        var streamed = await ImageNetDataset.OpenAsync(root, 2, DatasetKind.ImageNet);
+        var cached = await ImageNetDataset.OpenAsync(root, 2, DatasetKind.ImageNet, cache);
+        var expected = new byte[2 * 8 * 8 * 3];
+        var actual = new byte[expected.Length];
+        var labels = new int[2];
+        foreach (var (left, right) in new[] { (streamed.Train, cached.Train), (streamed.Validation, cached.Validation) })
+        {
+            left.AsDataset(8).ReadBatch(new[] { 1, 0 }, expected, labels);
+            right.AsDataset(8).ReadBatch(new[] { 1, 0 }, actual, labels);
+            CollectionAssert.AreEqual(expected, actual);
+        }
+        File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddMinutes(-1));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            ImageNetDataset.OpenAsync(root, 2, DatasetKind.ImageNet, cache));
+    }
+
     /// <summary>The CMC split uses identical dense synset labels even when source IDs and row order differ.</summary>
     [TestMethod]
-    public async Task FiltersParquetBySynsetInBothSplits()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FiltersParquetBySynsetInBothSplits(bool cached)
     {
         var root = _directory.FullName;
         var names = ImageNetDataset.ImageNet100Classes.Order(StringComparer.Ordinal).ToArray();
@@ -63,13 +138,20 @@ public sealed class ImageNetDatasetTests : IDisposable
             var labels = Enumerable.Range(0, paths.Length).Select(i => (long?)i).ToArray();
             await WriteParquet(Path.Combine(root, $"{split}-00000-of-00001.parquet"), (payloads, paths, labels));
         }
-        var (train, validation) = await ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet100);
+        var cache = cached ? Path.Combine(root, "cache") : null;
+        if (cached)
+        {
+            await ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet, cache);
+        }
+        var (train, validation) = await ImageNetDataset.OpenAsync(root, 0, DatasetKind.ImageNet100, cache);
         Assert.AreEqual(100, train.Count);
         Assert.AreEqual(100, validation.Count);
         var pixels = new byte[2 * 8 * 8 * 3];
         var targets = new int[2];
         train.AsDataset(8).ReadBatch(new[] { 0, 99 }, pixels, targets);
         CollectionAssert.AreEqual(new[] { 99, 0 }, targets);
+        Assert.AreEqual(21, pixels[0], 3);
+        Assert.AreEqual(120, pixels[^3], 3);
         validation.AsDataset(8).ReadBatch(new[] { 0, 99 }, pixels, targets);
         CollectionAssert.AreEqual(new[] { 0, 99 }, targets);
     }

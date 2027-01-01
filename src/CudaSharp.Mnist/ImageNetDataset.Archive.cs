@@ -152,21 +152,26 @@ sealed partial class ImageNetDataset
         try
         {
             var jpeg = buffer.AsSpan(0, sample.Length);
-            var position = 0;
-            while (position < jpeg.Length)
-            {
-                var read = RandomAccess.Read(file, jpeg[position..], sample.Offset + position);
-                if (read == 0)
-                {
-                    throw new EndOfStreamException($"Truncated ImageNet image at offset {sample.Offset}.");
-                }
-                position += read;
-            }
+            ReadExactly(file, jpeg, sample.Offset);
             return Cv2.ImDecode(jpeg, ImreadModes.Color);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    static void ReadExactly(SafeFileHandle file, Span<byte> buffer, long offset)
+    {
+        var position = 0;
+        while (position < buffer.Length)
+        {
+            var read = RandomAccess.Read(file, buffer[position..], offset + position);
+            if (read == 0)
+            {
+                throw new EndOfStreamException($"Truncated ImageNet image at offset {offset}.");
+            }
+            position += read;
         }
     }
 }

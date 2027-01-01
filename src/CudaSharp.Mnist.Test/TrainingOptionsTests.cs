@@ -85,6 +85,20 @@ public sealed class TrainingOptionsTests
         Assert.AreEqual(12, options.Fit.Epochs);
     }
 
+    /// <summary>Bitmap downsampling is independent of the network's final crop size.</summary>
+    [TestMethod]
+    public void ConfiguresImageNetBitmapCache()
+    {
+        var options = TrainingOptions.Parse(["--dataset", "imagenet-100", "--data-dir", "data",
+            "--bitmap-cache", "cache", "--bitmap-size", "160", "--image-size", "128"]);
+        Assert.AreEqual("cache", options.BitmapCache);
+        Assert.AreEqual(160, options.BitmapSize);
+        Assert.AreEqual(128, options.ImageSize);
+        Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--bitmap-cache", "cache"]));
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            TrainingOptions.Parse(["--dataset", "imagenet", "--data-dir", "data", "--bitmap-size", "160"]));
+    }
+
     /// <summary>Explicit network or layout overrides cannot bypass dataset validation.</summary>
     [TestMethod]
     public void RejectsIncompatibleOptions()

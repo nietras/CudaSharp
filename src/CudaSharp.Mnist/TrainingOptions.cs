@@ -18,7 +18,7 @@ static class DatasetKinds
 sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFormat Format,
     ImageFitOptions Fit, int BatchSize, Optimizer Optimizer, int Seed, bool Fuse,
     int ValidationSize, bool Best, int ImageSize, string? DataDirectory, string? Save, bool OneCycle,
-    int? SamplesPerEpoch, bool ReplayHard)
+    int? SamplesPerEpoch, bool ReplayHard, string? BitmapCache, int BitmapSize)
 {
     internal const string Help = """
         --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
@@ -26,7 +26,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 [--bit1] [--epochs N] [--batch-size N] [--lr RATE] [--seed N] [--deterministic] [--augment]
                 [--optimizer adamw|sgd|nesterov] [--momentum RATE | --one-cycle] [--weight-decay RATE]
                 [--samples-per-epoch N] [--replay-hard] [--validation-size N] [--best] [--patience N]
-                [--data-dir PATH] [--image-size N] [--save MODEL.onnx] [--unfused]
+                [--data-dir PATH] [--image-size N] [--bitmap-cache PATH [--bitmap-size N]]
+                [--save MODEL.onnx] [--unfused]
         Default: one shuffled compact MNIST epoch, 8-bit grayscale, batch 160, peak AdamW rate 0.012.
         --lr overrides the model's peak rate. SGD defaults to zero momentum, Nesterov to 0.9.
         --one-cycle uses a 30% cosine rise then cosine decay, with inverse momentum (AdamW beta1
@@ -43,7 +44,11 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         --replay-hard replaces 20% of draws after epoch one with the highest-loss of four prior draws.
         --data-dir selects a cache directory dedicated to the chosen dataset.
         ImageNet accepts Hugging Face ILSVRC/imagenet-1k Parquet shards in --data-dir or its data subfolder.
-        Parquet training shuffles row groups, then images within each group. No extraction or second copy.
+        Parquet training shuffles row groups, then images within each group. By default no extraction.
+        --bitmap-cache G:\ImageNet\bitmaps builds or reuses uncompressed BGR24 shards before training.
+        Requires ImageNet Parquet. Both 100 and 1K share all source rows; allow hundreds of GB on SSD.
+        --bitmap-size sets the cached short side (default 256), preserving aspect ratio, no upscaling,
+        long side capped at twice that size. Crops and flips still run per draw. Keep the original shards.
         Also supported: train/<class> and val/<class> images or ILSVRC2012_img_train.tar and ILSVRC2012_img_val.tar.
         Archive validation caches verified TFDS validation_labels.txt. --validation-size needs only training data.
         imagenet-100 selects the CMC synsets by image.path in Parquet, or accepts a prepared 100-class tree.
@@ -62,8 +67,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
     internal static TrainingOptions Parse(string[] args)
     {
         var dataset = DatasetKind.Mnist;
-        string? network = null, save = null, directory = null;
-        int? batch = null, size = null, patience = null, samples = null;
+        string? network = null, save = null, directory = null, bitmapCache = null;
+        int? batch = null, size = null, patience = null, samples = null, bitmapSize = null;
         var optimizerName = "adamw";
         float? rate = null, momentum = null;
         var decay = 0f;
@@ -95,6 +100,8 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
                 case "--seed": seed = Integer(); break;
                 case "--save": save = Value(); break;
                 case "--data-dir": directory = Value(); break;
+                case "--bitmap-cache": bitmapCache = Value(); break;
+                case "--bitmap-size": bitmapSize = Integer(); break;
                 case "--image-size": size = Integer(); break;
                 case "--epochs": epochs = Integer(); break;
                 case "--batch-size": batch = Integer(); break;
@@ -150,6 +157,14 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         {
             throw new ArgumentException("ImageNet requires --data-dir pointing to the local dataset root.");
         }
+        if (bitmapCache != null && (!dataset.IsImageNet() || string.IsNullOrWhiteSpace(bitmapCache)))
+        {
+            throw new ArgumentException("--bitmap-cache requires ImageNet and a cache directory.");
+        }
+        if (bitmapSize != null && (bitmapCache == null || bitmapSize <= 0))
+        {
+            throw new ArgumentException("--bitmap-size requires --bitmap-cache and a positive size.");
+        }
         if (best && validation == 0 && dataset != DatasetKind.TinyImageNet && !dataset.IsImageNet())
         {
             throw new ArgumentException("--best and --patience require --validation-size for a dataset with a test split.");
@@ -163,7 +178,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
             _ => ImageFormat.Planar8
         };
         return new(dataset, model, format, fit, batchSize, optimizer, seed, fuse,
-            validation, best, size ?? 224, directory, save, oneCycle, samples, replayHard);
+            validation, best, size ?? 224, directory, save, oneCycle, samples, replayHard, bitmapCache, bitmapSize ?? 256);
     }
 
     static DatasetKind ParseDataset(string name) => name.ToLowerInvariant() switch

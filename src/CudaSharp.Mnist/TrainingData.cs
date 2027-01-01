@@ -14,7 +14,8 @@ sealed record TrainingData(string Name, int Classes, ImageDataset Train, ImageDa
         var format = options.Format;
         if (options.Dataset.IsImageNet())
         {
-            var (train, validation) = await ImageNetDataset.OpenAsync(options.DataDirectory!, validationSize, options.Dataset);
+            var (train, validation) = await ImageNetDataset.OpenAsync(options.DataDirectory!, validationSize,
+                options.Dataset, options.BitmapCache, options.BitmapSize);
             var size = options.ImageSize;
             return new($"ImageNet ({train.Classes} classes, {size}x{size})", train.Classes,
                 train.AsDataset(size), validation.AsDataset(size), "Validation");

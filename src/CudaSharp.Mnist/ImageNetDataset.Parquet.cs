@@ -12,14 +12,14 @@ namespace CudaSharp.Mnist;
 
 sealed partial class ImageNetDataset
 {
-    sealed record ParquetGroup(string Path, int Index);
+    sealed record ParquetGroup(string Path, int Index, BitmapGroup? Bitmaps = null);
 
     static readonly FieldPath s_bytes = new("image", "bytes");
     static readonly FieldPath s_path = new("image", "path");
     static readonly FieldPath s_label = new("label");
 
     static async Task<(ImageNetDataset Train, ImageNetDataset Validation)> OpenParquetAsync(
-        string directory, int validationSize, DatasetKind kind)
+        string directory, int validationSize, DatasetKind kind, string? bitmapCache, int bitmapSize)
     {
         var train = Shards(directory, "train");
         var validation = validationSize == 0 ? Shards(directory, "validation") : null;
@@ -27,7 +27,13 @@ sealed partial class ImageNetDataset
             ? ImageNet100Classes.Order(StringComparer.Ordinal).Index()
                 .ToDictionary(p => p.Item, p => p.Index, StringComparer.Ordinal)
             : null;
-        var samples = await IndexParquetAsync(train, subset);
+        if (bitmapCache != null)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bitmapSize);
+            bitmapCache = Directory.CreateDirectory(Path.Combine(bitmapCache, $"bgr24-v1-{bitmapSize}")).FullName;
+            Console.WriteLine($"ImageNet bitmap cache: {bitmapCache}");
+        }
+        var samples = await IndexParquetAsync(train, subset, bitmapCache, bitmapSize);
         var classes = ClassCount(samples, "train");
         if (validation == null)
         {
@@ -52,7 +58,7 @@ sealed partial class ImageNetDataset
             }
             return (new(training, classes), new(scoring, classes));
         }
-        var evaluation = await IndexParquetAsync(validation, subset);
+        var evaluation = await IndexParquetAsync(validation, subset, bitmapCache, bitmapSize);
         if (ClassCount(evaluation, "validation") != classes)
         {
             throw new InvalidDataException("Parquet train and validation labels do not match.");
@@ -90,11 +96,13 @@ sealed partial class ImageNetDataset
         return paths;
     }
 
-    static async Task<Sample[]> IndexParquetAsync(string[] paths, Dictionary<string, int>? subset)
+    static async Task<Sample[]> IndexParquetAsync(string[] paths, Dictionary<string, int>? subset,
+        string? bitmapCache, int bitmapSize)
     {
-        // Only project the labels (or CMC synsets). Publish results in shard order, not task completion order.
+        // Decoding uses parallel workers inside each shard. Bound the number of resident compressed groups.
         var shards = new Sample[paths.Length][];
-        await Parallel.ForAsync(0, paths.Length, async (i, token) =>
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = bitmapCache == null ? Environment.ProcessorCount : 2 };
+        await Parallel.ForAsync(0, paths.Length, parallel, async (i, token) =>
         {
             var path = paths[i];
             await using var reader = await ParquetReader.CreateAsync(path, cancellationToken: token);
@@ -105,11 +113,14 @@ sealed partial class ImageNetDataset
                 throw new InvalidDataException($"Expected a binary image.bytes column in '{path}'.");
             }
             var field = schema.FindDataField(subset == null ? s_label : s_path);
-            var count = reader.Metadata?.NumRows ?? throw new InvalidDataException($"Missing Parquet metadata in '{path}'.");
-            var samples = new List<Sample>(subset == null ? checked((int)count) : 0);
+            var metadata = reader.Metadata ?? throw new InvalidDataException($"Missing Parquet metadata in '{path}'.");
+            var count = checked((int)metadata.NumRows);
+            var bitmaps = bitmapCache == null ? null :
+                await OpenBitmapsAsync(reader, bytes, path, count, bitmapCache, bitmapSize, token);
+            var samples = new List<Sample>(subset == null ? count : 0);
             for (var j = 0; j < reader.RowGroupCount; ++j)
             {
-                var group = new ParquetGroup(path, j);
+                var group = new ParquetGroup(path, j, bitmaps?[j]);
                 using var rows = reader.OpenRowGroupReader(j);
                 if (subset == null)
                 {

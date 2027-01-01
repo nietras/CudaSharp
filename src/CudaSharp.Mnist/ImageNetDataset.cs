@@ -48,10 +48,10 @@ sealed partial class ImageNetDataset
     internal int Classes { get; }
 
     internal static Task<(ImageNetDataset Train, ImageNetDataset Validation)> OpenAsync(
-        string directory, int validationSize, DatasetKind kind)
+        string directory, int validationSize, DatasetKind kind, string? bitmapCache = null, int bitmapSize = 256)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(validationSize);
-        if (Directory.Exists(Path.Combine(directory, "train")))
+        if (bitmapCache == null && Directory.Exists(Path.Combine(directory, "train")))
         {
             return Task.FromResult(Load(directory, validationSize, kind));
         }
@@ -59,8 +59,12 @@ sealed partial class ImageNetDataset
         {
             if (Directory.Exists(root) && Directory.EnumerateFiles(root, "train-*.parquet").Any())
             {
-                return OpenParquetAsync(root, validationSize, kind);
+                return OpenParquetAsync(root, validationSize, kind, bitmapCache, bitmapSize);
             }
+        }
+        if (bitmapCache != null)
+        {
+            throw new FileNotFoundException($"--bitmap-cache requires ImageNet Parquet shards in '{directory}' or its data subfolder.");
         }
         return OpenArchivesAsync(directory, validationSize, kind);
     }
@@ -152,14 +156,16 @@ sealed partial class ImageNetDataset
         return _samples[0].Group == null
             ? new(Count, ImageFormat.Bgr24, 3, size, size, Read)
             : new(Count, ImageFormat.Bgr24, 3, size, size, GroupSizes(_samples),
-                order => new ParquetImages(this, size, order));
+                order => _samples[0].Group!.Bitmaps == null
+                    ? new ParquetImages(this, size, order)
+                    : new BitmapImages(this, size, order));
 
         void Read(ReadOnlyMemory<int> indices, Span<byte> images, Span<int> labels, Random? random) =>
             ReadBatch(indices, images, labels, size, random);
     }
 
     unsafe void ReadBatch(ReadOnlyMemory<int> indices, Span<byte> images, Span<int> labels, int size,
-        Random? random, ReadOnlyMemory<byte>[]? encoded = null)
+        Random? random, ReadOnlyMemory<byte>[]? encoded = null, BitmapImages? bitmaps = null)
     {
         var bytes = checked(size * size * 3);
         int[]? seeds = null;
@@ -184,6 +190,12 @@ sealed partial class ImageNetDataset
             {
                 var sample = _samples[indices.Span[i]];
                 var crop = seeds == null ? null : new Random(seeds[i]);
+                var destination = new Span<byte>((byte*)address + i * bytes, bytes);
+                if (bitmaps != null)
+                {
+                    bitmaps.Read(sample, destination, crop);
+                    return;
+                }
                 using var image = encoded != null ? Cv2.ImDecode(encoded[i].Span, ImreadModes.Color) :
                     file != null ? ReadImage(file, sample) : Cv2.ImRead(sample.Path!, ImreadModes.Color);
                 if (image.Empty() || image.Type() != MatType.CV_8UC3)
@@ -192,7 +204,7 @@ sealed partial class ImageNetDataset
                         sample.Path ?? $"{_archive} at offset {sample.Offset}";
                     throw new InvalidDataException($"Cannot decode '{source}' as an 8-bit BGR image.");
                 }
-                Resize(image, new Span<byte>((byte*)address + i * bytes, bytes), size, crop);
+                Resize(image, destination, size, crop);
             });
         }
     }
