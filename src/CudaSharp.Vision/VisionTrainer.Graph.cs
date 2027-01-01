@@ -127,8 +127,10 @@ public sealed partial class VisionTrainer
             }
             var blocks = step.Layer.Op switch
             {
-                _ when step.Tensor => Blocks(step.TensorForwardWarps(n), 8),
+                _ when step.Tensor => step.TensorForwardBlocks(n),
                 Operation.BatchNorm => step.Layer.Channels,
+                Operation.LayerNorm => step.TokenNormBlocks(n),
+                Operation.Attention => step.AttentionBlocks(n),
                 Operation.Dense => Blocks(a.Count, 8),
                 Operation.Conv => Blocks(a.Count / step.OutputTile),
                 _ => Blocks(a.Count)
@@ -166,17 +168,28 @@ public sealed partial class VisionTrainer
                 {
                     var blocks = l.Op switch
                     {
-                        _ when step.Tensor => Blocks(step.TensorBackwardWarps(n), 8),
+                        _ when step.Tensor => step.TensorBackwardBlocks(n),
                         Operation.BatchNorm => l.Channels,
+                        Operation.LayerNorm => step.TokenNormBlocks(n),
+                        Operation.Attention => step.AttentionBlocks(n),
                         Operation.Concat => Blocks(Math.Max(_args[step.Source].Count, _args[step.Skip].Count)),
                         _ => Blocks(_args[step.Source].Count / step.InputTile)
                     };
                     Launch($"b{i}", blocks, _args[i]);
+                    if (l.Op == Operation.Attention)
+                    {
+                        Launch($"kv{i}", blocks, _args[i]);
+                    }
                 }
-                if (l.Op is Operation.Conv or Operation.Dense)
+                if (step.HasWeightKernel)
                 {
-                    var blocks = step.Tensor ? Blocks(step.TensorWeightWarps(n), 8) :
-                        l.Op == Operation.Conv ? step.WeightBlocks : Blocks(l.ParameterCount);
+                    var blocks = step.Tensor ? step.TensorWeightBlocks(n) :
+                        l.Op switch
+                        {
+                            Operation.Conv => step.WeightBlocks,
+                            Operation.LayerNorm => l.Channels,
+                            _ => Blocks(l.ParameterCount)
+                        };
                     Launch($"w{i}", blocks, _args[i]);
                     if (step.Tensor)
                     {

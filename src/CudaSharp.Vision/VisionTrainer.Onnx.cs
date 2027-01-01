@@ -30,6 +30,7 @@ public sealed partial class VisionTrainer
         var names = new Dictionary<VisionLayer, string> { [input] = "images" };
         var p = 0;
         var s = 0;
+        var opset = 17;
         for (var i = 1; i < _plan.Layers.Length; ++i)
         {
             var layer = _plan.Layers[i];
@@ -83,6 +84,30 @@ public sealed partial class VisionTrainer
                     norm.Attribute.Add(new AttributeProto { Name = "epsilon", Type = AttributeType.Float, F = layer.Epsilon });
                     s += 4 * c;
                     break;
+                case Operation.LayerNorm:
+                    Node("Transpose", y + ".nhwc", x).Attribute.Add(Ints("perm", 0, 2, 3, 1));
+                    var tokenNorm = Node("LayerNormalization", y + ".norm", y + ".nhwc",
+                        Tensor(y + ".scale", parameters, p, c, [c]),
+                        Tensor(y + ".bias", parameters, p + c, c, [c]));
+                    tokenNorm.Attribute.Add(new AttributeProto
+                    {
+                        Name = "epsilon",
+                        Type = AttributeType.Float,
+                        F = LayerNormEpsilon
+                    });
+                    Node("Transpose", y, y + ".norm").Attribute.Add(Ints("perm", 0, 3, 1, 2));
+                    break;
+                case Operation.PositionEmbedding:
+                    Node("Add", y, x, Tensor(y + ".positions", parameters, p, layer.Elements,
+                        [c, layer.Height, layer.Width]));
+                    break;
+                case Operation.Attention:
+                    Attention(layer, x, y);
+                    break;
+                case Operation.Gelu:
+                    opset = 20;
+                    Node("Gelu", y, x);
+                    break;
                 case Operation.AveragePool:
                 case Operation.MaxPool:
                     var pool = Node(layer.Op.ToString(), y, x);
@@ -123,9 +148,50 @@ public sealed partial class VisionTrainer
             IrVersion = 8,
             Graph = graph,
             ProducerName = "CudaSharp.Vision",
-            OpsetImport = { new OperatorSetIdProto { Version = 17 } }
+            OpsetImport = { new OperatorSetIdProto { Version = opset } }
         };
         model.WriteTo(destination);
+
+        void Attention(VisionLayer layer, string inputName, string outputName)
+        {
+            var heads = layer.Groups;
+            var width = layer.Channels / heads;
+            var area = layer.Height * layer.Width;
+            var q = outputName + ".q";
+            var k = outputName + ".k";
+            var v = outputName + ".v";
+            var qkv = Node("Split", outputName + ".qkv", inputName,
+                Shape(outputName + ".split", layer.Channels, layer.Channels, layer.Channels));
+            qkv.Attribute.Add(Int("axis", 1));
+            qkv.Output.Clear();
+            qkv.Output.Add(new[] { q, k, v });
+            var shape = Shape(outputName + ".heads", 0, heads, width, area);
+            Node("Reshape", q + ".ct", q, shape);
+            Node("Reshape", k + ".ct", k, shape);
+            Node("Reshape", v + ".ct", v, shape);
+            Node("Transpose", q + ".tc", q + ".ct").Attribute.Add(Ints("perm", 0, 1, 3, 2));
+            Node("Transpose", v + ".tc", v + ".ct").Attribute.Add(Ints("perm", 0, 1, 3, 2));
+            Node("MatMul", outputName + ".dot", q + ".tc", k + ".ct");
+            Node("Mul", outputName + ".scores", outputName + ".dot",
+                Tensor(outputName + ".scale", [1f / MathF.Sqrt(width)], 0, 1, []));
+            Node("Softmax", outputName + ".prob", outputName + ".scores");
+            Node("MatMul", outputName + ".tc", outputName + ".prob", v + ".tc");
+            Node("Transpose", outputName + ".ct", outputName + ".tc").Attribute.Add(Ints("perm", 0, 1, 3, 2));
+            Node("Reshape", outputName, outputName + ".ct",
+                Shape(outputName + ".shape", 0, layer.Channels, layer.Height, layer.Width));
+        }
+
+        string Shape(string name, params long[] dimensions)
+        {
+            graph.Initializer.Add(new TensorProto
+            {
+                Name = name,
+                DataType = (int)TensorProto.Types.DataType.Int64,
+                Dims = { dimensions.Length },
+                Int64Data = { dimensions }
+            });
+            return name;
+        }
 
         NodeProto Node(string op, string name, params string[] inputs)
         {

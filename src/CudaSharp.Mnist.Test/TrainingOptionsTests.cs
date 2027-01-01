@@ -20,6 +20,21 @@ public sealed class TrainingOptionsTests
         Assert.ThrowsExactly<ArgumentException>(() => TrainingOptions.Parse(["--precision", "fp8"]));
     }
 
+    /// <summary>ViT uses image-size-appropriate patches and accepts explicit optimizer overrides.</summary>
+    [TestMethod]
+    [DataRow("vit-tiny", 192)]
+    [DataRow("vit-small", 384)]
+    public void ConfiguresVisionTransformer(string name, int width)
+    {
+        var options = TrainingOptions.Parse(["--dataset", "cifar-10", "--network", name]);
+        var model = VisionLayer.Input(3, 32, 32).Apply(options.Model.Build(10));
+        StringAssert.Contains(model.Summary(), $"{width} x 8 x 8");
+        Assert.AreEqual(10, model.Elements);
+        Assert.AreEqual(0.05f, options.Fit.WeightDecay);
+        var noDecay = TrainingOptions.Parse(["--dataset", "cifar-10", "--network", name, "--weight-decay", "0"]);
+        Assert.AreEqual(0f, noDecay.Fit.WeightDecay);
+    }
+
     /// <summary>Model selection must not consume a benchmark's test labels.</summary>
     [TestMethod]
     [DataRow("mnist")]

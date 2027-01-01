@@ -237,6 +237,10 @@ public sealed partial class VisionTrainer : IDisposable
             {
                 a.Aux = Allocate(step.Fused ? (count - 1) / sizeof(float) + 1 : count);
             }
+            if (l.Op is Operation.LayerNorm or Operation.Attention)
+            {
+                a.Aux = Allocate(step.TokenStateSize(_capacity));
+            }
             var weights = parameters.AsSpan(step.ParameterOffset, l.WeightCount);
             if (l.Op == Operation.BatchNorm)
             {
@@ -244,9 +248,13 @@ public sealed partial class VisionTrainer : IDisposable
                 a.Aux = Offset(_stats, 2 * step.StatOffset);
                 stats.AsSpan(2 * step.StatOffset + l.Channels, l.Channels).Fill(1f);
             }
+            else if (l.Op == Operation.LayerNorm)
+            {
+                weights.Fill(1f);
+            }
             else if (l.WeightCount != 0)
             {
-                var scale = MathF.Sqrt(6f / l.FanIn);
+                var scale = l.Op == Operation.PositionEmbedding ? MathF.Sqrt(3f) * 0.02f : MathF.Sqrt(6f / l.FanIn);
                 foreach (ref var weight in weights)
                 {
                     weight = (2 * random.NextSingle() - 1) * scale;

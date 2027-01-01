@@ -78,22 +78,9 @@ static class VisionKernels
         }
 
         #if VISION_PRECISION
-        // Each warp computes a 16x8 output tile with FP32 accumulators. The accessors
-        // supply the three matrix products without materializing transposed feature maps.
-        template<class A, class B, class Store>
-        __device__ void matrixTile(int row, int col, int start, int end, A a, B b, Store store) {
-            int group = threadIdx.x%32/4, pair = threadIdx.x%4*2;
-            row += group;
+        struct MmaAccumulator {
             float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-            auto pack = [](unsigned lo, unsigned hi) { return lo | (hi << 16); };
-            #pragma unroll 1
-            for (int k = start + pair; k < end + pair; k += 16) {
-                unsigned a0 = pack(a(row, k), a(row, k+1));
-                unsigned a1 = pack(a(row+8, k), a(row+8, k+1));
-                unsigned a2 = pack(a(row, k+8), a(row, k+9));
-                unsigned a3 = pack(a(row+8, k+8), a(row+8, k+9));
-                unsigned b0 = pack(b(k, col+group), b(k+1, col+group));
-                unsigned b1 = pack(b(k+8, col+group), b(k+9, col+group));
+            __device__ void multiply(unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
                 #if VISION_PRECISION == 1
                 #define VISION_MMA "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                 #else
@@ -104,11 +91,33 @@ static class VisionKernels
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
                 #undef VISION_MMA
             }
-            col += pair;
-            store(row, col, d0);
-            store(row, col+1, d1);
-            store(row+8, col, d2);
-            store(row+8, col+1, d3);
+            template<class Store> __device__ void write(int row, int col, Store store) {
+                store(row, col, d0);
+                store(row, col+1, d1);
+                store(row+8, col, d2);
+                store(row+8, col+1, d3);
+            }
+        };
+        __device__ unsigned packFeatures(unsigned lo, unsigned hi) { return lo | (hi << 16); }
+
+        // Each warp computes a 16x8 output tile with FP32 accumulators. The accessors
+        // supply the three matrix products without materializing transposed feature maps.
+        template<class A, class B, class Store>
+        __device__ void matrixTile(int row, int col, int start, int end, A a, B b, Store store) {
+            int group = threadIdx.x%32/4, pair = threadIdx.x%4*2;
+            row += group;
+            MmaAccumulator result;
+            #pragma unroll 1
+            for (int k = start + pair; k < end + pair; k += 16) {
+                unsigned a0 = packFeatures(a(row, k), a(row, k+1));
+                unsigned a1 = packFeatures(a(row+8, k), a(row+8, k+1));
+                unsigned a2 = packFeatures(a(row, k+8), a(row, k+9));
+                unsigned a3 = packFeatures(a(row+8, k+8), a(row+8, k+9));
+                unsigned b0 = packFeatures(b(k, col+group), b(k+1, col+group));
+                unsigned b1 = packFeatures(b(k+8, col+group), b(k+9, col+group));
+                result.multiply(a0, a1, a2, a3, b0, b1);
+            }
+            result.write(row, col+pair, store);
         }
 
         template<int C, int H, int W, int O, int Y, int X, int K, int S, int P, bool Bias, bool Add>
@@ -187,6 +196,81 @@ static class VisionKernels
                 float dw = 0.f;
                 for (int j = 0; j < splits; ++j) dw += a.scratch[j*I*O+i];
                 a.dp[i] = dw/scale(a);
+            }
+        };
+
+        // A CTA stages each operand once for its eight MMA warps. The padding
+        // staggers bank addresses when warp lanes access different tile rows.
+        template<int C, int O, int Area, bool Bias, bool Add>
+        struct BlockedPointwise : TensorAffine<C, 1, Area, O, 1, Area, 1, 1, 0, Bias, Add> {
+            using Base = TensorAffine<C, 1, Area, O, 1, Area, 1, 1, 0, Bias, Add>;
+            static constexpr int Tile = 32, Width = 64, Pitch = 40;
+            static __device__ unsigned pair(const unsigned short *p) { return packFeatures(p[0], p[1]); }
+            static __device__ int samples(Args a) { return a.n*Area; }
+            template<int Channels> static __device__ int offset(int c, int s) {
+                return (s/Area*Channels+c)*Area+s%Area;
+            }
+            template<bool ARows, bool BColumns, class Left, class Right, class Store>
+            static __device__ void product(int row, int col, int limit, int first, int end,
+                                           Left lhs, Right rhs, Store store) {
+                __shared__ unsigned short aTile[Tile][Pitch], bTile[Width][Pitch];
+                int warp = threadIdx.x/32, group = threadIdx.x%32/4, lane = threadIdx.x%4*2;
+                int m = warp/4*16+group, n = warp%4*8;
+                MmaAccumulator firstHalf, secondHalf;
+                #pragma unroll 1
+                for (int k = first; k < end; k += Tile) {
+                    #pragma unroll
+                    for (int i = threadIdx.x; i < Tile*Tile; i += 256) {
+                        int slow = i/Tile, fast = i%Tile;
+                        int ar = ARows ? fast : slow, ak = ARows ? slow : fast;
+                        aTile[ar][ak] = k+ak < end ? lhs(row+ar, k+ak) : 0;
+                    }
+                    #pragma unroll
+                    for (int i = threadIdx.x; i < Tile*Width; i += 256) {
+                        int bc = BColumns ? i%Width : i/Tile, bk = BColumns ? i/Width : i%Tile;
+                        bTile[bc][bk] = col+bc < limit && k+bk < end ? rhs(k+bk, col+bc) : 0;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int fragment = 0; fragment < Tile; fragment += 16) {
+                        int d = fragment+lane;
+                        unsigned a0 = pair(&aTile[m][d]), a1 = pair(&aTile[m+8][d]);
+                        unsigned a2 = pair(&aTile[m][d+8]), a3 = pair(&aTile[m+8][d+8]);
+                        firstHalf.multiply(a0, a1, a2, a3,
+                            pair(&bTile[n+group][d]), pair(&bTile[n+group][d+8]));
+                        secondHalf.multiply(a0, a1, a2, a3,
+                            pair(&bTile[Tile+n+group][d]), pair(&bTile[Tile+n+group][d+8]));
+                    }
+                    __syncthreads();
+                }
+                auto write = [&](int r, int c, float x) { if (c < limit) store(r, c, x); };
+                firstHalf.write(row+m, col+n+lane, write);
+                secondHalf.write(row+m, col+Tile+n+lane, write);
+            }
+            static __device__ void forward(Args a) {
+                int count = samples(a), columns = (count+Width-1)/Width;
+                product<false, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, C,
+                    [&](int o, int c) { return a.w[o*C+c].bits; },
+                    [&](int c, int s) { return a.x[offset<C>(c, s)].bits; },
+                    [&](int o, int s, float x) { a.y[offset<O>(o, s)] = x+(Bias ? a.p[O*C+o] : 0.f); });
+            }
+            static __device__ void backward(Args a) {
+                int count = samples(a), columns = (count+Width-1)/Width;
+                float factor = Base::scale(a);
+                product<true, true>(blockIdx.x/columns*Tile, blockIdx.x%columns*Width, count, 0, O,
+                    [&](int c, int o) { return a.w[o*C+c].bits; },
+                    [&](int o, int s) { return Feature::encode(a.dy[offset<O>(o, s)]*factor); },
+                    [&](int c, int s, float x) { put<Add>(a.dx, offset<C>(c, s), x/factor); });
+            }
+            static __device__ void weights(Args a) {
+                constexpr int Columns = C/Width, Tiles = O/Tile*Columns;
+                int count = samples(a), chunk = Base::chunk(count), split = blockIdx.x/Tiles;
+                int first = split*chunk, end = min(first+chunk, count);
+                float factor = Base::scale(a);
+                product<false, false>(blockIdx.x%Tiles/Columns*Tile, blockIdx.x%Columns*Width, C, first, end,
+                    [&](int o, int s) { return Feature::encode(a.dy[offset<O>(o, s)]*factor); },
+                    [&](int s, int c) { return a.x[offset<C>(c, s)].bits; },
+                    [&](int o, int c, float x) { a.scratch[split*O*C+o*C+c] = x; });
             }
         };
         #endif
@@ -421,11 +505,12 @@ static class VisionKernels
             }
         };
 
-        enum Op { Identity, ReLU, Swish, Sigmoid, Dropout, Add };
+        enum Op { Identity, ReLU, Swish, Sigmoid, Dropout, Add, Gelu };
         template<Op Kind> __device__ float activate(float x) {
             if constexpr (Kind == ReLU) return fmaxf(0.f, x);
             if constexpr (Kind == Swish) return x/(1.f+expf(-x));
             if constexpr (Kind == Sigmoid) return 1.f/(1.f+expf(-x));
+            if constexpr (Kind == Gelu) return .5f*x*erfcf(-.7071067811865475f*x);
             return x;
         }
         template<Op Kind> __device__ float derivative(float x, float y) {
@@ -435,6 +520,8 @@ static class VisionKernels
                 return s + y*(1.f-s);
             }
             if constexpr (Kind == Sigmoid) return y*(1.f-y);
+            if constexpr (Kind == Gelu) return .5f*erfcf(-.7071067811865475f*x)
+                + .3989422804014327f*x*expf(-.5f*x*x);
             return 1.f;
         }
         template<Op Kind, bool Acc, bool AccSkip> struct Point {

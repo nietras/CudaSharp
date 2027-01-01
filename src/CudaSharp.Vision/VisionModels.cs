@@ -120,6 +120,36 @@ public static class VisionModels
             layer.BatchNorm(updateRate: 0.01f, epsilon);
     }
 
+    /// <summary>Creates a ViT-Tiny classifier with 12 blocks, width 192 and three heads.</summary>
+    /// <remarks>Uses learned patch positions and mean pooling. See <see href="https://arxiv.org/abs/2204.07118"/>
+    /// and <see href="https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/operations/Attention.html"/>.</remarks>
+    public static VisionModule ViTTiny(int classes, int patchSize = 16) =>
+        input => VisionTransformer(input, classes, patchSize, width: 192, heads: 3);
+
+    /// <summary>Creates a ViT-Small classifier with 12 blocks, width 384 and six heads.</summary>
+    /// <remarks>Uses learned patch positions and mean pooling. See <see href="https://arxiv.org/abs/2204.07118"/>
+    /// and <see href="https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/operations/Attention.html"/>.</remarks>
+    public static VisionModule ViTSmall(int classes, int patchSize = 16) =>
+        input => VisionTransformer(input, classes, patchSize, width: 384, heads: 6);
+
+    static VisionLayer VisionTransformer(VisionLayer input, int classes, int patchSize, int width, int heads)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(patchSize);
+        if (input.Height % patchSize != 0 || input.Width % patchSize != 0)
+        {
+            throw new ArgumentException("The ViT patch size must divide both input dimensions.", nameof(patchSize));
+        }
+        var x = input.Conv2D(width, patchSize, patchSize).PositionEmbedding();
+        for (var i = 0; i < 12; ++i)
+        {
+            var qkv = x.LayerNorm().Conv2D(3 * width, 1);
+            x = qkv.ScaledDotProductAttention(heads).Conv2D(width, 1).Plus(x);
+            var mlp = x.LayerNorm().Conv2D(4 * width, 1).Gelu().Conv2D(width, 1);
+            x = mlp.Plus(x);
+        }
+        return x.LayerNorm().GlobalAveragePool2D().Dense(classes);
+    }
+
     /// <summary>The <see href="https://github.com/tuomaso/train_mnist_fast"/> one-epoch CNN.</summary>
     public static VisionLayer FastMnist(VisionLayer input, int classes) =>
         input.Apply(FastMnist(classes));

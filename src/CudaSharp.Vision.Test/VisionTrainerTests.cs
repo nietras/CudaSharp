@@ -18,6 +18,171 @@ namespace CudaSharp.Vision.Test;
 [TestClass]
 public class VisionTrainerTests
 {
+    /// <summary>Checks tiled attention and all three projected gradients against independent CPU attention.</summary>
+    [TestMethod]
+    [DataRow(VisionPrecision.Float32)]
+    [DataRow(VisionPrecision.BFloat16)]
+    [DataRow(VisionPrecision.Float16)]
+    public void AttentionMatchesCpuWithPartialTiles(VisionPrecision precision)
+    {
+        RequireDevice();
+        cuDeviceGet(out var device, 0).Ok();
+        if (precision != VisionPrecision.Float32 && device.GetArchitecture() < 80)
+        {
+            Assert.Inconclusive("Tensor Core attention requires compute capability 8.0.");
+        }
+        const int area = 21, heads = 2, width = 17, channels = heads * width, count = 2;
+        const int elements = 3 * channels * area;
+        var input = VisionLayer.Input(3 * channels, 3, 7);
+        var output = input.PositionEmbedding().ScaledDotProductAttention(heads).GlobalAveragePool2D();
+        using var trainer = new VisionTrainer(output, 3, new Sgd(), precision, VisionLoss.MeanSquaredError);
+        var images = Images(count * elements).Select(x => 2 * x - 1).ToArray();
+        var targets = Images(count * channels);
+        var positions = Positions();
+        var expected = Reference();
+        var actual = new float[count * channels];
+        trainer.Predict(images, actual);
+        var tolerance = precision == VisionPrecision.BFloat16 ? 0.003 : 0.0006;
+        for (var i = 0; i < actual.Length; ++i)
+        {
+            Assert.AreEqual(expected[i], actual[i], tolerance);
+        }
+        const float rate = 0.25f, step = 0.001f;
+        var metrics = trainer.Train(new VisionBatch(images, targets), rate);
+        Assert.AreEqual(Loss(expected), metrics.Loss, tolerance);
+        var updated = Positions();
+        foreach (var projection in new[] { 0, 1, 2 })
+        {
+            foreach (var channel in new[] { 0, width - 1, width + 1, channels - 1 })
+            {
+                var i = (projection * channels + channel) * area + area - 2;
+                var saved = positions[i];
+                positions[i] = saved + step;
+                var high = Loss(Reference());
+                positions[i] = saved - step;
+                var low = Loss(Reference());
+                positions[i] = saved;
+                var gradient = (high - low) / (2 * step);
+                var gradientTolerance = precision == VisionPrecision.BFloat16 ? 0.000004 : 0.000001;
+                Assert.AreEqual(gradient, (saved - updated[i]) / rate,
+                    gradientTolerance + 0.03 * Math.Abs(gradient), $"projection {projection}, channel {channel}");
+            }
+        }
+        if (precision == VisionPrecision.Float32)
+        {
+            CheckOnnx(trainer, images, count, 3 * channels, 3, 7);
+        }
+
+        float[] Positions()
+        {
+            using var stream = new MemoryStream();
+            trainer.ExportOnnx(stream);
+            var initializer = Onnx.ModelProto.Parser.ParseFrom(stream.ToArray()).Graph.Initializer
+                .Single(x => x.Name.EndsWith(".positions", StringComparison.Ordinal));
+            return MemoryMarshal.Cast<byte, float>(initializer.RawData.Span).ToArray();
+        }
+
+        double Loss(double[] values) =>
+            values.Select((value, i) => (value - targets[i]) * (value - targets[i])).Average();
+
+        double[] Reference()
+        {
+            var result = new double[count * channels];
+            var probability = new double[area];
+            for (var n = 0; n < count; ++n)
+            {
+                for (var h = 0; h < heads; ++h)
+                {
+                    for (var q = 0; q < area; ++q)
+                    {
+                        for (var k = 0; k < area; ++k)
+                        {
+                            double dot = 0;
+                            for (var d = 0; d < width; ++d)
+                            {
+                                dot += Value(n, h, 0, d, q) * Value(n, h, 1, d, k);
+                            }
+                            probability[k] = Math.Exp(dot / Math.Sqrt(width));
+                        }
+                        var denominator = probability.Sum() * area;
+                        for (var d = 0; d < width; ++d)
+                        {
+                            for (var k = 0; k < area; ++k)
+                            {
+                                result[n * channels + h * width + d] +=
+                                    probability[k] * Value(n, h, 2, d, k) / denominator;
+                            }
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        double Value(int n, int h, int bank, int d, int token)
+        {
+            var offset = ((bank * heads + h) * width + d) * area + token;
+            return (double)images[n * elements + offset] + positions[offset];
+        }
+    }
+
+    /// <summary>Checks residual transformer training, deterministic replay, and ONNX normalization and GELU.</summary>
+    [TestMethod]
+    public void TransformerBlockTrainsAndExports()
+    {
+        RequireDevice();
+        var input = VisionLayer.Input(3, 8, 12);
+        var patches = input.Conv2D(8, 4, 4).PositionEmbedding();
+        var attention = patches.LayerNorm().Conv2D(24, 1).ScaledDotProductAttention(2).Conv2D(8, 1);
+        var residual = attention.Plus(patches);
+        var mlp = residual.LayerNorm().Conv2D(16, 1).Gelu().Conv2D(8, 1);
+        var model = mlp.Plus(residual).LayerNorm().GlobalAveragePool2D().Dense(4);
+        using var trainer = new VisionTrainer(model, 3);
+        var images = Images(2 * input.Elements);
+        var batch = new VisionBatch(images, new float[] { 1, 0, 0, 0, 0, 0, 1, 0 });
+        using var state = new MemoryStream();
+        trainer.Save(state);
+        var first = trainer.Train(batch, 0.005f);
+        for (var i = 0; i < 10; ++i)
+        {
+            trainer.Train(batch, 0.005f);
+        }
+        Assert.IsLessThan(first.Loss, trainer.Evaluate(batch).Loss);
+        CheckOnnx(trainer, images, 2, 3, 8, 12);
+        state.Position = 0;
+        trainer.Restore(state);
+        Assert.AreEqual(first, trainer.Train(batch, 0.005f));
+    }
+
+    /// <summary>Checks blocked projection weights and input adjoints on incomplete sample tiles.</summary>
+    [TestMethod]
+    [DataRow(VisionPrecision.BFloat16)]
+    [DataRow(VisionPrecision.Float16)]
+    public void BlockedProjectionMatchesWarpTiles(VisionPrecision precision)
+    {
+        RequireDevice();
+        cuDeviceGet(out var device, 0).Ok();
+        if (device.GetArchitecture() < 80)
+        {
+            Assert.Inconclusive("Tensor Core projections require compute capability 8.0.");
+        }
+        var input = VisionLayer.Input(128, 5, 7);
+        var model = input.PositionEmbedding().Conv2D(160, 1).GlobalAveragePool2D();
+        using var blocked = new VisionTrainer(model, 5, new Sgd(), precision, VisionLoss.MeanSquaredError);
+        using var baseline = new VisionTrainer(model, 5, new Sgd(), precision, VisionLoss.MeanSquaredError, fuse: false);
+        foreach (var count in new[] { 5, 3, 5 })
+        {
+            var images = Images(count * input.Elements);
+            var targets = Images(count * model.Elements);
+            var batch = new VisionBatch(images, targets);
+            Assert.AreEqual(baseline.Train(batch, 0.03f), blocked.Train(batch, 0.03f));
+            baseline.Predict(images, targets);
+            var actual = new float[targets.Length];
+            blocked.Predict(images, actual);
+            CollectionAssert.AreEqual(targets, actual);
+        }
+    }
+
     /// <summary>Mixed precision preserves predictions and SGD updates on spatial and channel tails.</summary>
     [TestMethod]
     [DataRow(VisionPrecision.BFloat16, 1)]

@@ -22,7 +22,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
 {
     internal const string Help = """
         --train [--dataset mnist|fashion|cifar-10|cifar-100|tiny-imagenet|imagenet-100|imagenet-1000|imagenet]
-                [--network compact|fast-mnist|fashion|airbench|resnet|mobile]
+                [--network compact|fast-mnist|fashion|airbench|resnet|mobile|vit-tiny|vit-small]
                 [--bit1] [--epochs N] [--batch-size N] [--lr RATE] [--seed N] [--deterministic] [--augment]
                 [--optimizer adamw|sgd|nesterov] [--momentum RATE | --one-cycle] [--weight-decay RATE]
                 [--samples-per-epoch N] [--replay-hard] [--validation-size N] [--best] [--patience N]
@@ -32,10 +32,12 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         --lr overrides the model's peak rate. SGD defaults to zero momentum, Nesterov to 0.9.
         --one-cycle uses a 30% cosine rise then cosine decay, with inverse momentum (AdamW beta1
         or SGD/Nesterov momentum) from 0.95 to 0.85 and back. Otherwise uses warmup and cosine decay.
-        Weight decay defaults to zero (decoupled for AdamW, L2 penalty for SGD and Nesterov).
+        Weight decay defaults to zero, or 0.05 for ViT with AdamW (decoupled for AdamW, L2 for SGD).
         --precision defaults to fp32. bf16 and fp16 store feature maps in 16 bits and use Tensor Cores
-        for eligible dense and ungrouped convolutions, with FP32 gradients, reductions and optimizer state.
+        for eligible dense, convolution and attention products, with FP32 gradient buffers, reductions and optimizer state.
         Defaults: compact (MNIST), fashion, airbench (CIFAR-10), resnet (CIFAR-100/Tiny), mobile (ImageNet).
+        ViT presets are supervised examples for color datasets. ImageNet ViT uses 16x16 patches (up to 384 tokens).
+        --unfused also disables shared-memory tiling for wide pointwise projections, for comparison.
         --bit1 thresholds pixels at 128. --fashion selects Fashion-MNIST and implies --train.
         --seed (default 42) controls initialization, shuffle, augmentation and dropout. Training is deterministic
         with the same data, seed, settings, GPU and software. --deterministic is accepted for compatibility.
@@ -72,8 +74,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         string? network = null, save = null, directory = null, bitmapCache = null;
         int? batch = null, size = null, patience = null, samples = null, bitmapSize = null;
         var optimizerName = "adamw";
-        float? rate = null, momentum = null;
-        var decay = 0f;
+        float? rate = null, momentum = null, decay = null;
         var epochs = 1;
         var validation = 0;
         var seed = 42;
@@ -150,7 +151,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
         }
         var fit = new ImageFitOptions(epochs, rate ?? model.PeakRate)
         {
-            WeightDecay = decay,
+            WeightDecay = decay ?? (optimizer is AdamW ? model.WeightDecay : 0),
             Patience = patience,
             Augmentation = !augment ? default : dataset switch
             {
@@ -209,7 +210,7 @@ sealed record TrainingOptions(DatasetKind Dataset, TrainingPreset Model, ImageFo
 }
 
 sealed record TrainingPreset(string Name, Func<int, VisionModule> Build,
-    int BatchSize = 160, float PeakRate = 0.003f)
+    int BatchSize = 160, float PeakRate = 0.003f, float WeightDecay = 0)
 {
     internal static TrainingPreset Resolve(DatasetKind dataset, string? network)
     {
@@ -234,7 +235,11 @@ sealed record TrainingPreset(string Name, Func<int, VisionModule> Build,
             "resnet" when dataset == DatasetKind.TinyImageNet => new(network, VisionModels.TinyImageNet),
             "mobile" when dataset.IsImageNet() => new(network, n => VisionModels.MobileNetV4Small(n), 64),
             "mobile" => new(network, n => VisionModels.MobileNetV4Small(n, divisor: 4), 128),
+            "vit-tiny" when !grayscale => new(network, n => VisionModels.ViTTiny(n, PatchSize()), 32, 0.001f, 0.05f),
+            "vit-small" when !grayscale => new(network, n => VisionModels.ViTSmall(n, PatchSize()), 16, 0.001f, 0.05f),
             _ => throw new ArgumentException($"Unsupported network '{network}' for {dataset}.")
         };
+
+        int PatchSize() => cifar ? 4 : dataset == DatasetKind.TinyImageNet ? 8 : 16;
     }
 }

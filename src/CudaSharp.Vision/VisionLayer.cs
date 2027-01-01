@@ -10,10 +10,13 @@ namespace CudaSharp.Vision;
 public sealed class VisionLayer
 {
     internal const float DefaultBatchNormEpsilon = 1e-5f;
+    internal const float LayerNormEpsilon = 1e-6f;
+    internal const int MaxAttentionTokens = 384;
 
     internal enum Operation
     {
-        Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add, Concat
+        Input, Conv, Dense, BatchNorm, ReLU, Sigmoid, Swish, Dropout, MaxPool, AveragePool, Add, Concat,
+        LayerNorm, PositionEmbedding, Attention, Gelu
     }
 
     VisionLayer(Operation op, VisionLayer? input, int channels, int height, int width,
@@ -41,10 +44,10 @@ public sealed class VisionLayer
         {
             Operation.Conv => checked(input!.Channels / groups * kernelHeight * kernelWidth),
             Operation.Dense => input!.Elements,
-            Operation.BatchNorm => 1,
+            Operation.BatchNorm or Operation.LayerNorm => 1,
             _ => 0
         };
-        WeightCount = checked(channels * FanIn);
+        WeightCount = op == Operation.PositionEmbedding ? Elements : checked(channels * FanIn);
         ParameterCount = checked(WeightCount + (bias ? channels : 0));
     }
 
@@ -89,7 +92,7 @@ public sealed class VisionLayer
         var layers = TopologicalOrder();
         var indices = new Dictionary<VisionLayer, int>();
         var text = new StringBuilder();
-        text.AppendLine("Layer  Operation    Inputs    Output (C x H x W)    Parameters");
+        text.AppendLine("Layer  Operation          Inputs    Output (C x H x W)    Parameters");
         long total = 0;
         for (var i = 0; i < layers.Length; ++i)
         {
@@ -101,7 +104,7 @@ public sealed class VisionLayer
             }
             var shape = $"{layer.Channels} x {layer.Height} x {layer.Width}";
             text.AppendLine(CultureInfo.InvariantCulture,
-                $"{i,-7}{layer.Op,-13}{inputs,-10}{shape,-22}{layer.ParameterCount,10}");
+                $"{i,-7}{layer.Op,-19}{inputs,-10}{shape,-22}{layer.ParameterCount,10}");
             total += layer.ParameterCount;
             indices.Add(layer, i);
         }
@@ -134,6 +137,34 @@ public sealed class VisionLayer
 
     /// <summary>Flattens each sample and applies a learned affine projection.</summary>
     public VisionLayer Dense(int outputs, bool bias = true) => new(Operation.Dense, this, outputs, 1, 1, bias: bias);
+
+    /// <summary>Normalizes the channels independently at each spatial position with learned scale and bias.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/operations/Normalizations.html"/>.</remarks>
+    public VisionLayer LayerNorm() => new(Operation.LayerNorm, this, Channels, Height, Width, bias: true);
+
+    /// <summary>Adds a learned embedding for each channel and spatial position, shared across images.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/tensorrt/latest/"/>.</remarks>
+    public VisionLayer PositionEmbedding() => new(Operation.PositionEmbedding, this, Channels, Height, Width);
+
+    /// <summary>Applies multi-head self-attention to packed query, key and value channel groups.</summary>
+    /// <remarks>The input has three equal channel groups ordered Q, K, V; each holds all heads.
+    /// The spatial grid supplies up to 384 tokens. See
+    /// <see href="https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/operations/Attention.html"/>.</remarks>
+    public VisionLayer ScaledDotProductAttention(int heads)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(heads);
+        if (Channels % 3 != 0 || Channels / 3 % heads != 0)
+        {
+            throw new ArgumentException("Each query, key and value projection must contain the same number of heads.",
+                nameof(heads));
+        }
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(Height * Width, MaxAttentionTokens);
+        return new(Operation.Attention, this, Channels / 3, Height, Width, groups: heads);
+    }
+
+    /// <summary>Applies the Gaussian error linear unit.</summary>
+    /// <remarks>See <see href="https://docs.nvidia.com/deeplearning/tensorrt/latest/"/>.</remarks>
+    public VisionLayer Gelu() => new(Operation.Gelu, this, Channels, Height, Width);
 
     /// <summary>Normalizes each channel over the batch and spatial axes; inference uses moving statistics.</summary>
     public VisionLayer BatchNorm(float updateRate = 0.1f) => BatchNorm(updateRate, DefaultBatchNormEpsilon);
